@@ -2,7 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-const page = readFileSync(new URL('../src/pages/GuestConsentPage.tsx', import.meta.url), 'utf8')
+// The consent text and checkboxes live in shared components, so check them together with the page.
+const page = ['../src/pages/GuestConsentPage.tsx', '../src/components/GuestConsentParts.tsx']
+  .map(file => readFileSync(new URL(file, import.meta.url), 'utf8')).join(String.fromCharCode(10))
 const server = readFileSync(new URL('../supabase/functions/guest-consent/index.ts', import.meta.url), 'utf8')
 const migration = readFileSync(new URL('../supabase/migrations/20261120130000_candidate_inline_profile_edit.sql', import.meta.url), 'utf8')
 const share = readFileSync(new URL('../supabase/functions/guest-share/index.ts', import.meta.url), 'utf8')

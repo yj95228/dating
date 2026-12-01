@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useContext, createContext, ReactNode, createElement } from 'react'
-import { supabase } from '@/lib/supabase'
-import type { Person, Match, PersonInsert, MatchInsert, MatchResult, PersonStatus, UserRole, Gender } from '@/types'
+import { guestFn, supabase } from '@/lib/supabase'
+import type { Person, Match, Registrant, PersonInsert, MatchInsert, MatchResult, PersonStatus, UserRole, Gender } from '@/types'
 
 interface DataContextValue {
   people: Person[]
@@ -11,6 +11,7 @@ interface DataContextValue {
   role: UserRole
   viewerGender: Gender | null
   canManage: boolean
+  registrants: Record<string, Registrant>
   refetch: () => Promise<void>
   addPerson: (data: PersonInsert) => Promise<void>
   updatePerson: (id: number, data: PersonInsert) => Promise<void>
@@ -42,6 +43,7 @@ function useDataInternal(role: UserRole, viewerGender: Gender | null): DataConte
   const [initialized, setInitialized] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const canManage = role === 'admin'
+  const [registrants, setRegistrants] = useState<Record<string, Registrant>>({})
 
   const fetchAll = useCallback(async () => {
     setLoading(true)
@@ -75,6 +77,22 @@ function useDataInternal(role: UserRole, viewerGender: Gender | null): DataConte
   }, [canManage])
 
   useEffect(() => { fetchAll() }, [fetchAll])
+
+  // Labels for people registered by guests. Failure only means no labels are shown.
+  useEffect(() => {
+    if (!canManage) { setRegistrants({}); return }
+    let cancelled = false
+    void (async () => {
+      try {
+        const { data, error: invokeError } = await supabase.functions.invoke(guestFn('guest-share'), {
+          body: { action: 'admin-registrants' },
+        })
+        if (cancelled || invokeError || !data?.registrants || typeof data.registrants !== 'object') return
+        setRegistrants(data.registrants as Record<string, Registrant>)
+      } catch { /* Labels are optional. */ }
+    })()
+    return () => { cancelled = true }
+  }, [canManage])
 
   const addPerson = async (data: PersonInsert) => {
     if (!canManage) throw new Error('Permission denied')
@@ -150,7 +168,7 @@ function useDataInternal(role: UserRole, viewerGender: Gender | null): DataConte
   }
 
   return {
-    people, matches, loading, initialized, error, role, viewerGender, canManage, refetch: fetchAll,
+    people, matches, loading, initialized, error, role, viewerGender, canManage, registrants, refetch: fetchAll,
     addPerson, updatePerson, deletePerson, updatePersonStatus, reorderPeople,
     addMatch, updateMatchResult, deleteMatch,
   }

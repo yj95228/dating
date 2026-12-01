@@ -1,5 +1,9 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.98.0'
 import { corsHeaders as sdkCorsHeaders } from 'npm:@supabase/supabase-js@2.98.0/cors'
+import {
+  blocksIntroducerDevice, isIntroducerRegistration, SELF_CONSENT_BLOCKED,
+  withSharedWith, type RegisteringPass,
+} from './registered-by.ts'
 
 const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? ''
 const anonKey = Deno.env.get('SUPABASE_ANON_KEY') ?? ''
@@ -202,6 +206,34 @@ const candidateAccessUrl = async (db: ReturnType<typeof adminClient>,
   const origin = trustedOrigin(req) || parseOrigin(appUrl) || 'https://dating-note.vercel.app'
   return origin + '/i-need-money#key=' + encodeURIComponent(key)
 }
+// Who registered this person through guest-share register-profile. Only an
+// introducer pass yields a name; admin-registered and self-registered -> null.
+const registrationContext = async (db: ReturnType<typeof adminClient>, personId: number) => {
+  const none = { pass: null as RegisteringPass | null, registeredBy: null as { name: string } | null }
+  const { data: person, error } = await db.from('people')
+    .select('registered_by_pass_id').eq('id', personId).maybeSingle()
+  // Before the self-registration migration the column (and such people) do not exist.
+  if (error?.code === '42703') return none
+  if (error) throw error
+  if (!person?.registered_by_pass_id) return none
+  const { data: pass, error: passError } = await db.from('guest_access_passes')
+    .select('id,person_id,request_id').eq('id', person.registered_by_pass_id).maybeSingle()
+  if (passError) throw passError
+  if (!pass || !isIntroducerRegistration(personId, pass)) return none
+  const { data: request, error: requestError } = pass.request_id
+    ? await db.from('guest_access_requests').select('visitor_name').eq('id', pass.request_id).maybeSingle()
+    : { data: null, error: null }
+  if (requestError) throw requestError
+  return { pass: pass as RegisteringPass, registeredBy: { name: request?.visitor_name || '소개한 분' } }
+}
+// Same lookup and hash as devicePass in guest-share. Revoked devices still
+// count: they identify the introducer's browser all the same.
+const devicePassId = async (db: ReturnType<typeof adminClient>, deviceKey: unknown) => {
+  if (typeof deviceKey !== 'string' || !/^[0-9a-f]{64}$/.test(deviceKey)) return null
+  const { data, error } = await db.from('guest_access_devices')
+    .select('pass_id').eq('token_hash', await digest(deviceKey)).maybeSingle()
+  return error || !data ? null : String(data.pass_id)
+}
 Deno.serve(async request => {
   const headers = cors(request)
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers })
@@ -231,16 +263,32 @@ Deno.serve(async request => {
       const person = await readPerson(admin, id)
       if (!person) return failure(headers, 404, '프로필을 찾을 수 없어요.')
       const preview = profileOf(person)
+      const context = await registrationContext(admin, id)
+      const fromIntroducerDevice = blocksIntroducerDevice(id, context.pass,
+        await devicePassId(admin, body.deviceKey))
+      const sharedWith = context.registeredBy?.name ?? null
       if (body.action === 'view') {
         const isEffective = await effective(person, consent)
+        // Opened tracking for the introducer's list: set once, never by the
+        // introducer's own browser. Touches no audited or compared column.
+        if (!fromIntroducerDevice) {
+          try {
+            await admin.from('guest_profile_consents')
+              .update({ first_viewed_at: new Date().toISOString() })
+              .eq('person_id', id).eq('secret_nonce', consent.secret_nonce)
+              .is('first_viewed_at', null)
+          } catch { /* best effort */ }
+        }
         return output(headers, 200, {
+          registeredBy: context.registeredBy,
+          fromIntroducerDevice,
           profile: preview, active: person.status === '활성',
           decision: isEffective ? 'approved' :
             consent.decision === 'approved' ? 'needs-review' : consent.decision,
           policyVersion: CONSENT_VERSION,
           previewSignature: await signatureOf(preview),
           managementSignature: await managementSignature(person),
-          managementSummary: managementSummary(person),
+          managementSummary: withSharedWith(managementSummary(person), sharedWith),
           managementAgreed: consent.management_agreed === true
             && consent.management_consent_version === MANAGEMENT_VERSION,
           deletionRequested: Boolean(consent.deletion_requested_at),
@@ -252,6 +300,8 @@ Deno.serve(async request => {
       if (decision !== 'approved' && decision !== 'declined'
           && decision !== 'withdrawn' && decision !== 'withdraw-all')
         return failure(headers, 400, '동의 여부를 선택해 주세요.')
+      // Best effort: only catches the introducer's own browse browser.
+      if (fromIntroducerDevice) return failure(headers, 403, SELF_CONSENT_BLOCKED)
 
       // Both categories are independent: optional guest disclosure must never
       // be required for agreeing to manage the candidate in the admin area.
@@ -288,7 +338,7 @@ Deno.serve(async request => {
           p_profile_signature: decision === 'approved' ? await signatureOf(corrected) : null,
           p_consent_version: CONSENT_VERSION,
           p_management_version: MANAGEMENT_VERSION,
-          p_management_summary: managementSummary(correctedPerson),
+          p_management_summary: withSharedWith(managementSummary(correctedPerson), sharedWith),
         })
         if (transactionError) return failure(headers, 503,
           '프로필 수정·동의 저장 기능이 아직 서버에 적용되지 않았어요. 주선자에게 알려주세요.')
@@ -308,7 +358,7 @@ Deno.serve(async request => {
         management_agreed: true,
         management_consented_at: now,
         management_consent_version: MANAGEMENT_VERSION,
-        management_snapshot: managementSummary(person),
+        management_snapshot: withSharedWith(managementSummary(person), sharedWith),
         deletion_requested_at: null,
       }
       // Never treat "declined" guest disclosure as a rejection of internal

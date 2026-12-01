@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { supabase } from '@/lib/supabase'
+import { guestFn, supabase } from '@/lib/supabase'
 import { S } from '@/styles'
 
 type ConsentStatus = {
@@ -47,7 +47,7 @@ export default function GuestConsentAdmin({ personId, profileVersion }:
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const invoke = async (body: Record<string, unknown>) => {
-    const { data, error: invokeError } = await supabase.functions.invoke('guest-consent', { body })
+    const { data, error: invokeError } = await supabase.functions.invoke(guestFn('guest-consent'), { body })
     if (invokeError || data?.error) throw Error(await errorFrom(invokeError,
       typeof data?.error === 'string' ? data.error : '요청이 실패했어요.'))
     return data as Record<string, unknown>

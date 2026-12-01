@@ -6,7 +6,7 @@ import Modal from '@/components/Modal'
 import PersonCard from '@/components/PersonCard'
 import PersonForm from '@/components/PersonForm'
 import { clearPersonDraft, readPersonDraft, writePersonDraft } from '@/lib/personDraft'
-import { sortPeopleForList } from '@/constants'
+import { getRegistrantLabel, sortPeopleForList } from '@/constants'
 import type { Person, PersonFormState, GenderFilter, PersonStatus } from '@/types'
 
 type StatusFilter = 'all' | 'active' | 'resting' | 'inactive'
@@ -14,7 +14,7 @@ type StatusFilter = 'all' | 'active' | 'resting' | 'inactive'
 export default function PeoplePage({ userId }: { userId: string }) {
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
-  const { people, canManage, viewerGender, addPerson, updatePerson, updatePersonStatus, deletePerson, reorderPeople } = useData()
+  const { people, canManage, viewerGender, registrants, addPerson, updatePerson, updatePersonStatus, deletePerson, reorderPeople } = useData()
   const [showFilter, setShowFilter] = useState(false)
   const [sortMode, setSortMode] = useState(false)
   const [sortBusy, setSortBusy] = useState(false)
@@ -45,6 +45,9 @@ export default function PeoplePage({ userId }: { userId: string }) {
       : 'active'
   const showInactive = statusFilter === 'inactive'
   const showDirect = searchParams.get('direct')
+  const registeredParam = searchParams.get('registered')
+  const registeredFilter: 'all' | 'me' | 'others' = registeredParam === 'me' || registeredParam === 'others'
+    ? registeredParam : 'all'
 
   const setFilter = (key: string, value: string | null) => {
     setSearchParams((prev) => {
@@ -100,7 +103,9 @@ export default function PeoplePage({ userId }: { userId: string }) {
 
   const filtered = sortPeopleForList(base
     .filter((p) => filterG === 'all' || p.gender === filterG)
-    .filter((p) => showDirect === null ? true : showDirect === 'true' ? p.is_direct : !p.is_direct))
+    .filter((p) => showDirect === null ? true : showDirect === 'true' ? p.is_direct : !p.is_direct)
+    .filter((p) => !canManage || registeredFilter === 'all'
+      || (registeredFilter === 'me' ? !p.registered_by_pass_id : Boolean(p.registered_by_pass_id))))
 
   // Preview each move locally: don't wait for the database to show the new order.
   // Save the full group in one RPC only when the user releases the handle.
@@ -239,7 +244,7 @@ export default function PeoplePage({ userId }: { userId: string }) {
     : filtered
 
   // 적용된 필터 수 (성별 제외)
-  const activeFilterCount = [statusFilter !== 'all', showDirect !== null].filter(Boolean).length
+  const activeFilterCount = [statusFilter !== 'all', showDirect !== null, canManage && registeredFilter !== 'all'].filter(Boolean).length
 
   const genderBtn = (label: string, value: GenderFilter, activeColor: { border: string; bg: string; color: string }) => (
     <button key={value} onClick={() => setFilter('gender', value)}
@@ -306,6 +311,18 @@ export default function PeoplePage({ userId }: { userId: string }) {
             </div>
           </div>
 
+          {/* 등록자 */}
+          {canManage && (
+            <div style={{ marginBottom: 12 }}>
+              <div style={{ fontSize: 11, color: 'rgba(255,255,255,0.3)', fontWeight: 700, marginBottom: 8, textTransform: 'uppercase', letterSpacing: '0.08em' }}>등록자</div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {filterChip('전체', registeredFilter === 'all', () => setFilter('registered', null))}
+                {filterChip('내가 등록', registeredFilter === 'me', () => setFilter('registered', 'me'))}
+                {filterChip('다른 사람이 등록', registeredFilter === 'others', () => setFilter('registered', 'others'))}
+              </div>
+            </div>
+          )}
+
           {/* 상태 */}
           <div>
             <div style={{ fontSize: 11, color: 'rgba(255,255,255,0.3)', fontWeight: 700, marginBottom: 8, textTransform: 'uppercase', letterSpacing: '0.08em' }}>상태</div>
@@ -359,6 +376,7 @@ export default function PeoplePage({ userId }: { userId: string }) {
             <PersonCard key={p.id} person={p}
               people={people}
               canManage={canManage}
+              registrantLabel={getRegistrantLabel(p, registrants)}
               onEdit={openEdit}
               onStatusChange={handleStatusChange}
               onDelete={(id) => deletePerson(id)}
@@ -412,7 +430,7 @@ export default function PeoplePage({ userId }: { userId: string }) {
         <Modal title={formState.person ? '인물 수정' : '인물 추가'} onClose={closeForm}
           initialScrollTop={formState.person ? 0 : readPersonDraft(userId).scrollTop}
           onScrollPositionChange={formState.person ? undefined : (scrollTop) => { writePersonDraft(userId, { scrollTop }) }}>
-          <PersonForm initial={formState.person} draftUserId={formState.person ? undefined : userId} onSave={handleSave} />
+          <PersonForm initial={formState.person} lockProfile={Boolean(formState.person?.registered_by_pass_id)} draftUserId={formState.person ? undefined : userId} onSave={handleSave} />
         </Modal>
       )}
     </>

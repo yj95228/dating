@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useData } from '@/hooks/useData'
-import { supabase } from '@/lib/supabase'
+import { guestFn, supabase } from '@/lib/supabase'
 import { getPersonDisplayName } from '@/constants'
 import { S } from '@/styles'
 
@@ -15,15 +15,27 @@ interface Interest {
   status: RequestStatus
   created_at: string
 }
-interface Choice { request_id: string; person_id: number }
+interface Choice {
+  request_id: string; person_id: number
+  response: 'pending' | 'accepted' | 'declined'
+  responded_at: string | null
+  responded_by: 'person' | 'admin' | null
+}
+const responderLabel = { person: '본인', admin: '운영자' } as const
+const choiceStatus = (choice: Choice) => {
+  if (choice.response === 'pending') return '응답 대기'
+  const by = choice.responded_by ? ` · ${responderLabel[choice.responded_by]}` : ''
+  return (choice.response === 'accepted' ? '수락' : '거절') + by
+}
 type AccessRequest = {
   id: string; visitor_name: string; applicant_kind: 'candidate' | 'introducer'
   referrer_id: string | null; referrer_note: string | null
   status: 'pending' | 'approved' | 'rejected'; created_at: string
+  person_id?: number | null
 }
 type Referrer = { id: string; name: string; url: string; revoked_at: string | null }
 const portalInvoke = async (body: Record<string, unknown>) => {
-  const { data, error } = await supabase.functions.invoke('guest-portal', { body })
+  const { data, error } = await supabase.functions.invoke(guestFn('guest-portal'), { body })
   if (error || data?.error) {
     let message = typeof data?.error === 'string' ? data.error : '서버 요청에 실패했어요.'
     const context = error?.context
@@ -59,7 +71,7 @@ const PAGE_SIZE = 20
 
 export default function AdminGuestPage() {
   const navigate = useNavigate()
-  const { people, canManage } = useData()
+  const { people, matches, addMatch, refetch, registrants, canManage } = useData()
   const [requests, setRequests] = useState<Interest[]>([])
   const [choices, setChoices] = useState<Choice[]>([])
   const [accessRequests, setAccessRequests] = useState<AccessRequest[]>([])
@@ -67,8 +79,6 @@ export default function AdminGuestPage() {
   const [referrerDraft, setReferrerDraft] = useState('')
   const [accessReloadKey, setAccessReloadKey] = useState(0)
   const [tab, setTab] = useState<RequestTab>('pending')
-  const [searchDraft, setSearchDraft] = useState('')
-  const [search, setSearch] = useState('')
   const [page, setPage] = useState(0)
   const [total, setTotal] = useState(0)
   const [counts, setCounts] = useState<Record<RequestStatus, number>>({
@@ -79,11 +89,6 @@ export default function AdminGuestPage() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-
-  useEffect(() => {
-    const id = window.setTimeout(() => setSearch(searchDraft.trim()), 300)
-    return () => window.clearTimeout(id)
-  }, [searchDraft])
 
   useEffect(() => {
     if (!canManage) return
@@ -117,14 +122,13 @@ export default function AdminGuestPage() {
         .order('id', { ascending: false })
       if (tab === 'pending') query = query.in('status', ['new', 'checking'])
       else if (tab !== 'all') query = query.eq('status', tab)
-      if (search) query = query.ilike('nickname', `%${search}%`)
       const { data, error: queryError, count } = await query.range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1)
       if (queryError) throw queryError
       const loaded = (data ?? []) as Interest[]
       let loadedChoices: Choice[] = []
       if (loaded.length) {
         const result = await supabase.from('guest_interest_choices')
-          .select('request_id,person_id').in('request_id', loaded.map(req => req.id))
+          .select('request_id,person_id,response,responded_at,responded_by').in('request_id', loaded.map(req => req.id))
         if (result.error) throw result.error
         loadedChoices = (result.data ?? []) as Choice[]
       }
@@ -139,7 +143,7 @@ export default function AdminGuestPage() {
       if (!cancelled) setError(err instanceof Error ? err.message : '신청 목록을 불러오지 못했어요.')
     }).finally(() => { if (!cancelled) setListLoading(false) })
     return () => { cancelled = true }
-  }, [canManage, tab, search, page, reloadKey])
+  }, [canManage, tab, page, reloadKey])
 
   useEffect(() => {
     if (!canManage) return
@@ -187,6 +191,20 @@ export default function AdminGuestPage() {
     await navigator.clipboard.writeText(data.url)
     setNotice('개인 링크를 복사했어요. 해당 이용자에게만 전달해 주세요.')
   })
+  // Linking lets the visitor act as that person (see admin-link-person), so confirm first.
+  const linkVisitor = (item: AccessRequest, personId: number | null) => {
+    const person = people.find(p => p.id === personId)
+    const message = personId === null
+      ? `${item.visitor_name}님의 인물 연결을 해제할까요?`
+      : `${item.visitor_name}님을 "${person ? getPersonDisplayName(person, people) : '선택한 인물'}"(으)로 연결할까요?\n\n`
+        + '이 방문자는 그 인물에게 온 관심을 보고 답할 수 있게 돼요. 같은 사람이 맞는지 꼭 확인해 주세요.'
+    if (!window.confirm(message)) return
+    void run(async () => {
+      await portalInvoke({ action: 'admin-link-person', id: item.id, personId })
+      setNotice(personId === null ? '인물 연결을 해제했어요.' : '방문자를 인물과 연결했어요.')
+      refreshAccess()
+    })
+  }
   const revokeAccess = (id: string) => run(async () => {
     await portalInvoke({ action: 'admin-revoke', id })
     setNotice('해당 개인 링크를 중지했어요.')
@@ -207,6 +225,45 @@ export default function AdminGuestPage() {
       setReloadKey(value => value + 1)
     }
   })
+  const respondFor = (requestId: string, personId: number, response: 'accepted' | 'declined') => run(async () => {
+    const { data, error: invokeError } = await supabase.functions.invoke(guestFn('guest-share'), {
+      body: { action: 'admin-respond-interest', requestId, personId, response },
+    })
+    if (invokeError || data?.error) {
+      let message = typeof data?.error === 'string' ? data.error : '응답을 저장하지 못했어요.'
+      const context = invokeError?.context
+      if (context instanceof Response) {
+        try { const payload = await context.clone().json(); if (payload?.error) message = payload.error }
+        catch { /* use fallback */ }
+      }
+      throw Error(message)
+    }
+    setChoices(prev => prev.map(choice =>
+      choice.request_id === requestId && choice.person_id === personId
+        ? { ...choice, response, responded_by: 'admin', responded_at: new Date().toISOString() } : choice))
+    // A decline may have added (or a later accept removed) an automatic '실패' match.
+    await refetch()
+    setNotice('운영자 응답으로 저장했어요.')
+  })
+  // An accepted interest becomes a '진행중' match when the requester is linked to a
+  // person of the opposite gender. A declined one is recorded as '실패' by the server.
+  const matchPair = (applicantId: number | null, chosenId: number) => {
+    const applicant = people.find(p => p.id === applicantId)
+    const chosen = people.find(p => p.id === chosenId)
+    if (!applicant || !chosen || applicant.gender === chosen.gender) return null
+    return applicant.gender === 'male'
+      ? { male_id: applicant.id, female_id: chosen.id }
+      : { male_id: chosen.id, female_id: applicant.id }
+  }
+  const registerMatch = (requestId: string, pair: { male_id: number; female_id: number }) => run(async () => {
+    await addMatch({ ...pair, result: '진행중', note: '관심 신청 수락' })
+    const { error: updateError } = await supabase.from('guest_interest_requests')
+      .update({ status: 'connected' }).eq('id', requestId)
+    if (updateError) throw updateError
+    setNotice('매칭 이력에 진행중으로 등록하고 신청을 소개 완료로 옮겼어요.')
+    setPage(0)
+    setReloadKey(value => value + 1)
+  })
   const changeTab = (next: RequestTab) => {
     setTab(next)
     setPage(0)
@@ -217,7 +274,7 @@ export default function AdminGuestPage() {
     setPage(0)
     setReloadKey(value => value + 1)
   }
-
+  const pendingAccess = accessRequests.filter(item => item.status === 'pending').length
 
   if (!canManage) return <p>관리자만 사용할 수 있어요.</p>
   const pending = counts.new + counts.checking
@@ -235,6 +292,99 @@ export default function AdminGuestPage() {
         onClick={() => navigate('/public-preview')}
         style={{ width: '100%', padding: '13px 14px', marginBottom: 20,
           textAlign: 'left', fontWeight: 700 }}>👀 공개 프로필 보기 ›</button>
+      {/* New visitors waiting for approval come first and are never collapsed. */}
+      <section style={{ ...S.card, padding: 16, marginBottom: 24,
+        ...(pendingAccess > 0 ? { border: '1px solid rgba(252,211,77,0.55)' } : {}) }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <h2 style={{ fontSize: 17, margin: 0 }}>
+            🙋 신규 방문자 승인
+            {pendingAccess > 0 && <span style={{ marginLeft: 8, fontSize: 13, color: '#fcd34d' }}>
+              대기 {pendingAccess}건
+            </span>}
+          </h2>
+          <button type="button" className="btn-icon" onClick={refreshAccess} disabled={busy}
+            style={{ fontSize: 12 }}>↻ 새로고침</button>
+        </div>
+        {pendingAccess === 0 && (
+          <p style={{ fontSize: 13, color: '#a9a3c9', margin: '10px 0 0' }}>대기 중인 이용 신청이 없어요.</p>
+        )}
+        {accessRequests.filter(item => item.status === 'pending').map(item => (
+          <div key={item.id} style={{ borderTop: '1px solid rgba(255,255,255,0.1)',
+            padding: '13px 0 2px', marginTop: 12 }}>
+            <strong style={{ fontSize: 15 }}>{item.visitor_name}</strong>
+            <p style={{ fontSize: 12, color: '#a9a3c9', lineHeight: 1.7, margin: '4px 0 10px' }}>
+              {item.applicant_kind === 'introducer' ? '중간 주선자' : '소개받을 사람'}
+              {' · '}
+              {referrers.find(ref => ref.id === item.referrer_id)?.name
+                || item.referrer_note || '소개 경로 미기재'}
+              {' · '}{new Date(item.created_at).toLocaleDateString('ko-KR')}
+            </p>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" disabled={busy} style={{ ...S.btnPrimary, flex: 1 }}
+                onClick={() => void reviewAccess(item.id, 'approved')}>승인</button>
+              <button type="button" disabled={busy} className="btn-outline"
+                onClick={() => void reviewAccess(item.id, 'rejected')}>거절</button>
+            </div>
+          </div>
+        ))}
+        <details style={{ marginTop: 14 }}>
+          <summary style={{ cursor: 'pointer', fontSize: 13, color: '#c4b5fd' }}>
+            처리된 방문자 {accessRequests.filter(item => item.status !== 'pending').length}명 보기
+          </summary>
+          {accessRequests.filter(item => item.status !== 'pending').map(item => (
+            <div key={item.id} style={{ borderTop: '1px solid rgba(255,255,255,0.1)',
+              padding: '10px 0' }}>
+              <strong>{item.visitor_name}</strong>
+              <span style={{ fontSize: 12, color: '#a9a3c9', marginLeft: 8 }}>
+                {item.status === 'approved' ? '승인' : '거절'}
+                {' · '}{referrers.find(ref => ref.id === item.referrer_id)?.name || item.referrer_note}
+              </span>
+              {item.status === 'approved' && (() => {
+                const linkedPerson = people.find(p => p.id === item.person_id)
+                // Linked to a profile this visitor uploaded themself: fixed, not editable here.
+                const ownPass = linkedPerson?.registered_by_pass_id
+                const selfRegistered = Boolean(ownPass && registrants[ownPass]?.request_id === item.id)
+                return (
+                  <>
+                    {selfRegistered ? (
+                      <p style={{ fontSize: 12, color: '#6ee7b7', margin: '8px 0 0' }}>
+                        연결된 인물: {getPersonDisplayName(linkedPerson!, people)} (본인이 올린 프로필)
+                      </p>
+                    ) : (
+                      <select aria-label={`${item.visitor_name} 인물 연결`} value={item.person_id ?? ''}
+                        disabled={busy}
+                        onChange={event => linkVisitor(item, event.target.value ? Number(event.target.value) : null)}
+                        style={{ display: 'block', width: 'auto', maxWidth: '100%', marginTop: 8,
+                          padding: '5px 8px', fontSize: 12, borderRadius: 8, fontFamily: 'inherit',
+                          color: item.person_id ? '#f1f0ff' : '#a9a3c9',
+                          background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(255,255,255,0.12)' }}>
+                        <option value="">인물 연결 ▾</option>
+                        {people.map(person => (
+                          <option key={person.id} value={person.id}>
+                            {[
+                              getPersonDisplayName(person, people),
+                              person.gender === 'male' ? '남' : '여',
+                              person.year ? person.year + '년생' : null,
+                              person.location, person.job,
+                              person.status !== '활성' ? person.status : null,
+                            ].filter(Boolean).join(' · ')}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                      <button type="button" disabled={busy} className="btn-outline"
+                        onClick={() => void copyPersonalUrl(item.id)}>개인 링크 복사</button>
+                      <button type="button" disabled={busy} className="btn-outline"
+                        onClick={() => void revokeAccess(item.id)}>접근 중지</button>
+                    </div>
+                  </>
+                )
+              })()}
+            </div>
+          ))}
+        </details>
+      </section>
       <h2 style={{ fontSize: 20, marginTop: 0 }}>💌 관심 신청 관리</h2>
       {error && <p role="alert" style={{ color: '#f87171', fontSize: 13 }}>{error}</p>}
       {notice && <p role="status" style={{ color: '#c4b5fd', fontSize: 13 }}>{notice}</p>}
@@ -266,20 +416,16 @@ export default function AdminGuestPage() {
             </button>
           ))}
         </div>
-        <input aria-label="신청자 닉네임 검색" value={searchDraft}
-          onChange={event => { setSearchDraft(event.target.value); setPage(0); setRequests([]) }}
-          placeholder="신청자 닉네임 검색"
-          style={{ ...S.input, fontSize: 13, marginBottom: 14 }} />
         {requests.length === 0 && !listLoading && (
-          <p style={{ color: '#a9a3c9', fontSize: 13 }}>
-            {search ? '검색 결과가 없어요.' : '이 상태의 신청이 없어요.'}
-          </p>
+          <p style={{ color: '#a9a3c9', fontSize: 13 }}>이 상태의 신청이 없어요.</p>
         )}
         {requests.map(req => {
           const chosen = choices.filter(choice => choice.request_id === req.id)
           const connected = people.find(p => p.id === req.applicant_person_id)
+          const mutual = chosen.length > 0 && chosen.every(choice => choice.response === 'accepted')
           return (
-            <details key={req.id} style={{ ...S.card, padding: '12px 14px', marginBottom: 9 }}>
+            <details key={req.id} style={{ ...S.card, padding: '12px 14px', marginBottom: 9,
+              ...(mutual ? { border: '1px solid #6ee7b7' } : {}) }}>
               <summary style={{ cursor: 'pointer', listStyle: 'none', padding: '2px 0' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8,
                   justifyContent: 'space-between' }}>
@@ -287,6 +433,9 @@ export default function AdminGuestPage() {
                   <span style={{ fontSize: 11, fontWeight: 700, flexShrink: 0,
                     color: statusColors[req.status] }}>{statusLabels[req.status]}</span>
                 </div>
+                {mutual && <div style={{ fontSize: 12, fontWeight: 700, color: '#6ee7b7', marginTop: 6 }}>
+                  💞 수락 — 매칭 등록할 차례
+                </div>}
                 <div style={{ fontSize: 11, color: '#a9a3c9', marginTop: 6 }}>
                   {req.applicant_kind === 'introducer' ? '중간 주선자' : '소개받을 사람'}
                   {' · 관심 '}{chosen.length}명
@@ -300,12 +449,67 @@ export default function AdminGuestPage() {
                 {chosen.map(choice => {
                   const person = people.find(p => p.id === choice.person_id)
                   return (
-                    <button key={choice.person_id} type="button" className="btn-outline"
-                      onClick={() => navigate(`/people/${choice.person_id}`)}
-                      style={{ display: 'block', width: '100%', marginBottom: 6, textAlign: 'left' }}>
-                      {person ? getPersonDisplayName(person, people) : '삭제된 후보'}
-                      {' · '}{person?.year ?? '?'}년생 → 상세보기
-                    </button>
+                    <div key={choice.person_id} style={{ marginBottom: 10, padding: '11px 12px',
+                      borderRadius: 12, background: 'rgba(255,255,255,0.035)',
+                      border: '1px solid rgba(255,255,255,0.08)' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <button type="button" onClick={() => navigate(`/people/${choice.person_id}`)}
+                          style={{ flex: 1, minWidth: 0, textAlign: 'left', background: 'none', border: 'none',
+                            padding: 0, color: '#f1f0ff', fontSize: 14, fontWeight: 700,
+                            fontFamily: 'inherit', cursor: 'pointer', overflowWrap: 'anywhere' }}>
+                          {person ? getPersonDisplayName(person, people) : '삭제된 후보'}
+                          <span style={{ color: '#a9a3c9', fontWeight: 500, fontSize: 12 }}>
+                            {' · '}{person?.year ?? '?'}년생 ›
+                          </span>
+                        </button>
+                        <span style={{ flexShrink: 0, fontSize: 11, fontWeight: 700, padding: '4px 9px',
+                          borderRadius: 999,
+                          color: choice.response === 'accepted' ? '#6ee7b7'
+                            : choice.response === 'declined' ? '#fda4af' : '#c4b5fd',
+                          background: choice.response === 'accepted' ? 'rgba(110,231,183,0.12)'
+                            : choice.response === 'declined' ? 'rgba(253,164,175,0.12)' : 'rgba(196,181,253,0.12)' }}>
+                          {choiceStatus(choice)}
+                        </span>
+                      </div>
+                      {/* Only while unanswered: the operator answers for a person who doesn't respond. */}
+                      {choice.response === 'pending' && (
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
+                          {(['accepted', 'declined'] as const).map(value => (
+                            <button key={value} type="button" disabled={busy}
+                              onClick={() => void respondFor(req.id, choice.person_id, value)}
+                              style={{ padding: '5px 14px', borderRadius: 8, fontSize: 12,
+                                fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer',
+                                ...(value === 'accepted'
+                                  ? { color: '#d1fae5', background: 'rgba(16,185,129,0.22)',
+                                      border: '1px solid rgba(110,231,183,0.45)' }
+                                  : { color: '#e5e1f5', background: 'rgba(255,255,255,0.05)',
+                                      border: '1px solid rgba(255,255,255,0.14)' }) }}>
+                              {value === 'accepted' ? '수락' : '거절'}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {choice.response === 'accepted' && (() => {
+                        const pair = matchPair(req.applicant_person_id, choice.person_id)
+                        if (!pair) return (
+                          <p style={{ fontSize: 11, color: '#a9a3c9', margin: '6px 0 0', lineHeight: 1.6 }}>
+                            아래에서 신청자를 인물과 연결하면 매칭으로 등록할 수 있어요.
+                          </p>
+                        )
+                        const existing = matches.find(m => m.male_id === pair.male_id && m.female_id === pair.female_id)
+                        return existing ? (
+                          <p style={{ fontSize: 11, color: '#6ee7b7', margin: '6px 0 0' }}>
+                            매칭 이력에 있어요 · {existing.result}
+                          </p>
+                        ) : (
+                          <button type="button" disabled={busy}
+                            onClick={() => void registerMatch(req.id, pair)}
+                            style={{ ...S.btnPrimary, width: '100%', marginTop: 6, padding: '9px 12px', fontSize: 13 }}>
+                            💞 매칭 진행중으로 등록
+                          </button>
+                        )
+                      })()}
+                    </div>
                   )
                 })}
                 <label htmlFor={`link-person-${req.id}`}
@@ -321,7 +525,13 @@ export default function AdminGuestPage() {
                   <option value="">연결 안 함 · 닉네임만 관리</option>
                   {people.map(person => (
                     <option key={person.id} value={person.id}>
-                      {getPersonDisplayName(person, people)} · {person.year ?? '연도 미입력'}
+                      {[
+                        getPersonDisplayName(person, people),
+                        person.gender === 'male' ? '남' : '여',
+                        person.year ? person.year + '년생' : null,
+                        person.location, person.job,
+                        person.status !== '활성' ? person.status : null,
+                      ].filter(Boolean).join(' · ')}
                     </option>
                   ))}
                 </select>
@@ -364,20 +574,14 @@ export default function AdminGuestPage() {
         )}
       </section>
 
-      <h3 style={{ fontSize: 15, color: '#c4b5fd', marginTop: 20 }}>신규 방문자 관리</h3>
       <details style={{ ...S.card, padding: 16, marginBottom: 12 }}>
         <summary style={{ cursor: 'pointer', fontSize: 15, fontWeight: 700,
-          color: '#ddd6fe' }}>🔐 신규 방문자 승인
-          {accessRequests.filter(item => item.status === 'pending').length > 0 &&
-            <span style={{ marginLeft: 8, fontSize: 12, color: '#fcd34d' }}>
-              대기 {accessRequests.filter(item => item.status === 'pending').length}건
-            </span>}
-        </summary>
+          color: '#ddd6fe' }}>🔗 일반 신청 링크</summary>
         <p style={{ color: '#a9a3c9', fontSize: 12, lineHeight: 1.7 }}>
           기존 후보는 각자 개인정보 동의 링크로 바로 이용하고,
-          새 방문자만 여기서 승인해요. 회원가입은 필요 없어요.
+          새 방문자는 이 링크로 신청한 뒤 위에서 승인해요. 회원가입은 필요 없어요.
         </p>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 16 }}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
           <input aria-label="일반 소개팅 링크" readOnly
             value={window.location.origin + '/i-need-money'}
             style={{ ...S.input, minWidth: 0, flex: 1, fontSize: 12 }} />
@@ -386,54 +590,6 @@ export default function AdminGuestPage() {
             링크 복사
           </button>
         </div>
-        <button type="button" className="btn-icon" onClick={refreshAccess} disabled={busy}>
-          ↻ 승인 목록 새로고침
-        </button>
-        {!accessRequests.some(item => item.status === 'pending') && (
-          <p style={{ fontSize: 12, color: '#a9a3c9' }}>대기 중인 이용 신청이 없어요.</p>
-        )}
-        {accessRequests.filter(item => item.status === 'pending').map(item => (
-          <div key={item.id} style={{ borderTop: '1px solid rgba(255,255,255,0.1)',
-            padding: '13px 0' }}>
-            <strong style={{ fontSize: 14 }}>{item.visitor_name}</strong>
-            <p style={{ fontSize: 12, color: '#a9a3c9', lineHeight: 1.7 }}>
-              {item.applicant_kind === 'introducer' ? '중간 주선자' : '소개받을 사람'}
-              {' · '}
-              {referrers.find(ref => ref.id === item.referrer_id)?.name
-                || item.referrer_note || '소개 경로 미기재'}
-              {' · '}{new Date(item.created_at).toLocaleDateString('ko-KR')}
-            </p>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button type="button" disabled={busy} style={{ ...S.btnPrimary, flex: 1 }}
-                onClick={() => void reviewAccess(item.id, 'approved')}>승인</button>
-              <button type="button" disabled={busy} className="btn-outline"
-                onClick={() => void reviewAccess(item.id, 'rejected')}>거절</button>
-            </div>
-          </div>
-        ))}
-        <details style={{ marginTop: 16 }}>
-          <summary style={{ cursor: 'pointer', fontSize: 13, color: '#c4b5fd' }}>
-            처리된 방문자 {accessRequests.filter(item => item.status !== 'pending').length}명 보기
-          </summary>
-          {accessRequests.filter(item => item.status !== 'pending').map(item => (
-            <div key={item.id} style={{ borderTop: '1px solid rgba(255,255,255,0.1)',
-              padding: '10px 0' }}>
-              <strong>{item.visitor_name}</strong>
-              <span style={{ fontSize: 12, color: '#a9a3c9', marginLeft: 8 }}>
-                {item.status === 'approved' ? '승인' : '거절'}
-                {' · '}{referrers.find(ref => ref.id === item.referrer_id)?.name || item.referrer_note}
-              </span>
-              {item.status === 'approved' && (
-                <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-                  <button type="button" disabled={busy} className="btn-outline"
-                    onClick={() => void copyPersonalUrl(item.id)}>개인 링크 복사</button>
-                  <button type="button" disabled={busy} className="btn-outline"
-                    onClick={() => void revokeAccess(item.id)}>접근 중지</button>
-                </div>
-              )}
-            </div>
-          ))}
-        </details>
       </details>
       <details style={{ ...S.card, padding: 16, marginBottom: 16 }}>
         <summary style={{ cursor: 'pointer', fontSize: 15, fontWeight: 700,

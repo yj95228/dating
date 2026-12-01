@@ -2,6 +2,14 @@ import { createClient } from 'npm:@supabase/supabase-js@2.98.0'
 import { corsHeaders as sdkCorsHeaders } from 'npm:@supabase/supabase-js@2.98.0/cors'
 import webpush from 'npm:web-push@3.6.7'
 import { hideMatchedProfiles } from './match-visibility.ts'
+import {
+  parseRegistrationConsent, parseRegistrationProfile, registrationKindFor,
+  registrationManagementSummary, registrationStatus, type RegistrationKind,
+} from './registration.ts'
+import {
+  buildReceivedInterests, introducerCanEdit, nextRateWindow, parseInterestResponse,
+  parsePersonId, parseUuid, registeredPersonState, type ConsentFacts,
+} from './registered-people.ts'
 
 const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? ''
 const anonKey = Deno.env.get('SUPABASE_ANON_KEY') ?? ''
@@ -269,8 +277,9 @@ const approvedPeople = async (admin: ReturnType<typeof adminClient>): Promise<Pu
 // anonymous/referrer visitor passes cannot be mapped to an existing candidate.
 const visiblePeopleForVisitor = async (
   admin: ReturnType<typeof adminClient>, personId: number | null,
+  approved?: PublicPerson[],
 ): Promise<PublicPerson[]> => {
-  const people = await approvedPeople(admin)
+  const people = approved ?? await approvedPeople(admin)
   if (personId === null) return people
   const { data: matches, error } = await admin.from('matches')
     .select('male_id,female_id')
@@ -309,8 +318,25 @@ const devicePass = async (db: ReturnType<typeof adminClient>, deviceKey: unknown
   if (error) throw error
   return !pass?.revoked_at ? pass as AccessPass : null
 }
-const passVisitor = async (db: ReturnType<typeof adminClient>, pass: AccessPass | null) => {
+type Visitor = {
+  passId: string; requestId: string | null; personId: number | null; name: string; kind: string
+}
+const passVisitor = async (db: ReturnType<typeof adminClient>, pass: AccessPass | null): Promise<Visitor | null> => {
   if (!pass) return null
+  // A request pass is authorized by its approved request, also after the holder
+  // registered themself and the pass got linked to that person (person_id).
+  // The linked person only identifies "self" for hiding own/matched profiles.
+  if (pass.request_id) {
+    const { data: request, error } = await db.from('guest_access_requests')
+      .select('status,visitor_name,applicant_kind').eq('id', pass.request_id)
+      .eq('access_token_hash', pass.access_token_hash).maybeSingle()
+    if (error) throw error
+    return request?.status === 'approved'
+      ? { passId: pass.id, requestId: pass.request_id,
+          personId: pass.person_id ? Number(pass.person_id) : null,
+          name: request.visitor_name, kind: request.applicant_kind }
+      : null
+  }
   if (pass.person_id) {
     const { data: consent, error: consentError } = await db.from('guest_profile_consents')
       .select('secret_nonce,management_agreed,management_consent_version,deletion_requested_at')
@@ -323,20 +349,128 @@ const passVisitor = async (db: ReturnType<typeof adminClient>, pass: AccessPass 
       .select('name').eq('id', pass.person_id).maybeSingle()
     if (personError) throw personError
     return person
-      ? { personId: Number(pass.person_id), name: person.name || '기존 등록 후보', kind: 'candidate' }
+      ? { passId: pass.id, requestId: null, personId: Number(pass.person_id),
+          name: person.name || '기존 등록 후보', kind: 'candidate' }
       : null
   }
-  if (!pass.request_id) return null
-  const { data: request, error } = await db.from('guest_access_requests')
-    .select('status,visitor_name,applicant_kind').eq('id', pass.request_id)
-    .eq('access_token_hash', pass.access_token_hash).maybeSingle()
+  return null
+}
+// What this pass may register. Read-only; kind and count come from the DB only.
+const registrationFor = async (db: ReturnType<typeof adminClient>, visitor: Visitor) => {
+  const kind = registrationKindFor({ request_id: visitor.requestId }, visitor.kind)
+  if (!kind) return registrationStatus(null, 0, visitor.personId)
+  const { count, error } = await db.from('people')
+    .select('id', { count: 'exact', head: true }).eq('registered_by_pass_id', visitor.passId)
   if (error) throw error
-  return request?.status === 'approved'
-    ? { personId: null, name: request.visitor_name, kind: request.applicant_kind }
-    : null
+  return registrationStatus(kind, count ?? 0, visitor.personId)
+}
+// Must stay identical to hmac() in supabase/functions/guest-consent/index.ts,
+// which is what validates /consent/<personId>-<code> links.
+const consentLinkCode = async (personId: number, nonce: string) => {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(serviceKey),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const signed = await crypto.subtle.sign('HMAC', key,
+    new TextEncoder().encode('guest-consent-v1:' + personId + ':' + nonce))
+  return [...new Uint8Array(signed)].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 32)
+}
+const REGISTRATION_BURST ={ windowMs: 10 * 60 * 1000, max: 10 }
+const registrationFailures: Record<string, [number, string]> = {
+  'forbidden': [401, '개인 링크를 확인해 주세요.'],
+  'kind-changed': [409, '이용 정보가 바뀌었어요. 새로고침한 뒤 다시 시도해 주세요.'],
+  'already-registered': [409, '이미 내 프로필을 등록했어요.'],
+  'limit': [409, '소개할 수 있는 인원(20명)을 모두 등록했어요.'],
+  'invalid': [400, '입력한 프로필과 동의 내용을 확인해 주세요.'],
 }
 const personalPass = async (db: ReturnType<typeof adminClient>, token: unknown) =>
   passVisitor(db, await devicePass(db, token))
+
+// "My people": rows whose registered_by_pass_id is this pass. This filter is
+// the only ownership rule; ids sent by the client are always checked against it.
+type OwnedPerson = PublicPerson & { name: string | null; status: string; created_at: string }
+const ownedPeople = async (db: ReturnType<typeof adminClient>, passId: string, personId?: number) => {
+  let query = db.from('people')
+    .select('id,name,gender,year,height,location,job,is_direct,ideal_type,note,sort_order,status,created_at')
+    .eq('registered_by_pass_id', passId)
+  if (personId !== undefined) query = query.eq('id', personId)
+  const { data, error } = await query
+    .order('created_at', { ascending: false }).order('id', { ascending: false })
+  if (error) throw error
+  return (data ?? []) as OwnedPerson[]
+}
+const consentFacts = async (db: ReturnType<typeof adminClient>, ids: number[]) => {
+  if (!ids.length) return new Map<number, NonNullable<ConsentFacts>>()
+  const { data, error } = await db.from('guest_profile_consents')
+    .select('person_id,decision,management_agreed,deletion_requested_at,first_viewed_at,secret_nonce')
+    .in('person_id', ids)
+  if (error) throw error
+  return new Map((data ?? []).map(row => [Number(row.person_id),
+    row as NonNullable<ConsentFacts> & { secret_nonce: string }]))
+}
+// Best-effort fixed window in guest_access_attempts, keyed per pass and purpose.
+const PERSON_LINK_LIMIT = { windowMs: 10 * 60 * 1000, max: 30 }
+const withinRateLimit = async (db: ReturnType<typeof adminClient>, purpose: string,
+  passId: string, limit: { windowMs: number; max: number }) => {
+  const fingerprint = await digest('guest-' + purpose + ':' + passId + ':' + serviceKey)
+  const { data, error } = await db.from('guest_access_attempts')
+    .select('failures,locked_until').eq('fingerprint', fingerprint).maybeSingle()
+  if (error) throw error
+  const now = Date.now()
+  const next = nextRateWindow(data, now, limit)
+  if (!next.allowed) return false
+  const { error: saveError } = await db.from('guest_access_attempts').upsert({
+    fingerprint, failures: next.failures, locked_until: next.locked_until,
+    updated_at: new Date(now).toISOString(),
+  })
+  if (saveError) throw saveError
+  return true
+}
+const myPersonFailures: Record<string, [number, string]> = {
+  'not-found': [404, '내가 등록한 사람을 찾을 수 없어요.'],
+  'decided': [409, '본인이 이미 동의 여부를 선택해서 이제 프로필은 본인만 수정할 수 있어요.'],
+  'forbidden': [401, '개인 링크를 확인해 주세요.'],
+  'invalid': [400, '이름·성별과 프로필 입력값을 확인해 주세요.'],
+}
+const respondFailures: Record<string, [number, string]> = {
+  'not-found': [404, '응답할 관심 신청을 찾을 수 없어요.'],
+  'locked': [409, '이미 연결이 진행된 신청이라 응답을 바꿀 수 없어요.'],
+  'forbidden': [403, '이 관심 신청에는 응답할 수 없어요.'],
+  'invalid': [400, '응답을 확인해 주세요.'],
+}
+// A declined interest is recorded in the admin's match history as '실패', which also
+// keeps the two people out of each other's lists (hideMatchedProfiles). Changing the
+// answer back to accepted removes only that automatic record. Needs a requester
+// profile of the opposite gender; otherwise there is no pair to record.
+const AUTO_DECLINE_NOTE = '관심 신청 거절 (자동 기록)'
+const syncDeclinedMatch = async (db: ReturnType<typeof adminClient>,
+  requestId: string, personId: number, answer: 'accepted' | 'declined') => {
+  const { data: request, error: requestError } = await db.from('guest_interest_requests')
+    .select('applicant_person_id').eq('id', requestId).maybeSingle()
+  if (requestError) throw requestError
+  const applicantId = request?.applicant_person_id ? Number(request.applicant_person_id) : null
+  if (!applicantId || applicantId === personId) return
+  const { data: pair, error: pairError } = await db.from('people')
+    .select('id,gender').in('id', [applicantId, personId])
+  if (pairError) throw pairError
+  const applicant = pair?.find(p => Number(p.id) === applicantId)
+  const chosen = pair?.find(p => Number(p.id) === personId)
+  if (!applicant || !chosen || applicant.gender === chosen.gender) return
+  const male_id = applicant.gender === 'male' ? applicantId : personId
+  const female_id = applicant.gender === 'male' ? personId : applicantId
+  const { data: existing, error: matchError } = await db.from('matches')
+    .select('id,result,note').eq('male_id', male_id).eq('female_id', female_id)
+  if (matchError) throw matchError
+  if (answer === 'declined') {
+    if (existing?.length) return
+    const { error } = await db.from('matches').insert({ male_id, female_id, result: '실패', note: AUTO_DECLINE_NOTE })
+    if (error) throw error
+    return
+  }
+  const auto = (existing ?? []).filter(m => m.note === AUTO_DECLINE_NOTE && m.result === '실패')
+  if (auto.length) {
+    const { error } = await db.from('matches').delete().in('id', auto.map(m => m.id))
+    if (error) throw error
+  }
+}
 const pairingCode = () => {
   const bytes = crypto.getRandomValues(new Uint32Array(1))
   return String(bytes[0] % 1_000_000_000).padStart(9, '0')
@@ -353,7 +487,8 @@ const validSubscription = (input: unknown): input is Subscription => {
     && typeof sub.keys?.p256dh === 'string' && sub.keys.p256dh.length <= 300
     && typeof sub.keys?.auth === 'string' && sub.keys.auth.length <= 100
 }
-const sendPush = async (admin: ReturnType<typeof adminClient>) => {
+const sendPush = async (admin: ReturnType<typeof adminClient>,
+  message: { body: string; url: string } = { body: '새 관심 신청이 도착했어요.', url: '/requests' }) => {
   if (!vapidPublic || !vapidPrivate || !vapidSubject) return
   const { data: subscriptions, error } = await admin.from('guest_push_subscriptions')
     .select('endpoint,subscription').limit(100)
@@ -362,7 +497,7 @@ const sendPush = async (admin: ReturnType<typeof adminClient>) => {
   await Promise.allSettled(subscriptions.map(async sub => {
     try {
       await webpush.sendNotification(sub.subscription as Subscription,
-        JSON.stringify({ title: '소개팅 주선 노트', body: '새 관심 신청이 도착했어요.', url: '/requests' }),
+        JSON.stringify({ title: '소개팅 주선 노트', body: message.body, url: message.url }),
         { TTL: 60 * 60 })
     } catch (error) {
       const status = (error as { statusCode?: number })?.statusCode
@@ -472,18 +607,259 @@ Deno.serve(async request => {
       return response(headers, 200, { linked: true })
     }
 
-    const visitor = payload.action === 'browse' || payload.action === 'submit'
-      ? await personalPass(admin, payload.accessToken) : null
-    if ((payload.action === 'browse' || payload.action === 'submit') && !visitor) {
+    const visitorAction = payload.action === 'browse' || payload.action === 'submit'
+      || payload.action === 'register-profile' || payload.action === 'my-profile-link'
+      || payload.action === 'my-people' || payload.action === 'my-person-link'
+      || payload.action === 'update-my-person' || payload.action === 'set-my-person-active'
+      || payload.action === 'received-interests' || payload.action === 'respond-interest'
+    const visitor = visitorAction ? await personalPass(admin, payload.accessToken) : null
+    if (visitorAction && !visitor) {
       return failure(headers, 401, '개인 링크를 확인해 주세요.')
     }
 
     if (payload.action === 'browse') {
       // Candidate consent, not any access link, authorizes disclosure.
       const people = await visiblePeopleForVisitor(admin, visitor!.personId)
+      // Registration info is an optional UI hint: never let it break browsing
+      // (e.g. Edge Function deployed before the registration migration).
+      let registration = null
+      try { registration = await registrationFor(admin, visitor!) } catch { registration = null }
+      // Same kind of hint: mark listed people this pass registered.
+      let mine = new Set<number>()
+      try {
+        const { data, error } = await admin.from('people').select('id')
+          .eq('registered_by_pass_id', visitor!.passId)
+        if (!error) mine = new Set((data ?? []).map(row => Number(row.id)))
+      } catch { mine = new Set() }
       return response(headers, 200, { people: people.map(p => ({
         id: p.id, sort_order: p.sort_order, ...publicProfile(p),
-      })) })
+        ...(mine.has(p.id) ? { mine: true } : {}),
+      })), registration })
+    }
+
+    // An approved, browser-bound request visitor registers people without
+    // another admin approval. Kind comes from the stored request only:
+    // candidate -> 'self' (themself, once), introducer -> 'other' (up to 20).
+    if (payload.action === 'register-profile') {
+      const kind: RegistrationKind | null = registrationKindFor({ request_id: visitor!.requestId }, visitor!.kind)
+      if (!kind) return failure(headers, 403, '이 링크로는 프로필을 등록할 수 없어요.')
+      const profile = parseRegistrationProfile(payload.profile)
+      if (!profile) return failure(headers, 400, '이름·성별과 프로필 입력값을 확인해 주세요.')
+      let decision: 'approved' | 'declined' | null = null
+      if (kind === 'self') {
+        const consent = parseRegistrationConsent(payload.consent, CONSENT_VERSION)
+        if (consent === 'stale-policy') {
+          return failure(headers, 409, '안내 문구가 바뀌었어요. 새로고침한 뒤 다시 확인해 주세요.')
+        }
+        if (!consent) return failure(headers, 400, '본인 확인과 개인정보 보관·이용 동의(필수)를 확인해 주세요.')
+        decision = consent.decision
+      } else if (payload.consent !== undefined) {
+        return failure(headers, 400, '소개하는 사람의 동의는 본인이 직접 해야 해요.')
+      }
+      // Friendly early answers; the RPC re-checks every limit under a row lock.
+      const status = await registrationFor(admin, visitor!)
+      if (!status.canRegister) {
+        const [code, message] = registrationFailures[kind === 'self' ? 'already-registered' : 'limit']
+        return failure(headers, code, message)
+      }
+      const { count: recent, error: recentError } = await admin.from('people')
+        .select('id', { count: 'exact', head: true }).eq('registered_by_pass_id', visitor!.passId)
+        .gte('created_at', new Date(Date.now() - REGISTRATION_BURST.windowMs).toISOString())
+      if (recentError) throw recentError
+      if ((recent ?? 0) >= REGISTRATION_BURST.max) {
+        return failure(headers, 429, '등록이 많아요. 잠시 후 다시 시도해 주세요.')
+      }
+      // Sign through the exact helpers approvedPeople uses for the public list.
+      const draft: PublicPerson = {
+        id: 0, gender: profile.gender, year: profile.year, height: profile.height,
+        location: profile.location, job: profile.job, is_direct: false,
+        ideal_type: profile.ideal_type, note: profile.note, sort_order: null,
+      }
+      const { data, error: registerError } = await admin.rpc('register_guest_person', {
+        p_pass_id: visitor!.passId,
+        p_expected_kind: kind,
+        p_name: profile.name,
+        p_profile: publicProfile(draft),
+        p_decision: decision,
+        p_profile_signature: decision === 'approved' ? await profileSignature(draft) : null,
+        p_consent_version: kind === 'self' ? CONSENT_VERSION : null,
+        p_management_version: kind === 'self' ? MANAGEMENT_VERSION : null,
+        p_management_summary: kind === 'self' ? registrationManagementSummary(profile.name) : null,
+      })
+      if (registerError) {
+        return failure(headers, 503, '프로필을 저장하지 못했어요. 잠시 후 다시 시도하거나 주선자에게 알려주세요.')
+      }
+      const result = (data ?? {}) as { person_id?: number; kind?: string; registered_count?: number; error?: string }
+      if (result.error || !Number.isSafeInteger(result.person_id)) {
+        const [code, message] = registrationFailures[result.error ?? ''] ?? [503, '프로필을 저장하지 못했어요.']
+        return failure(headers, code, message)
+      }
+      // Push is best effort and carries no names; registration already committed.
+      try {
+        await sendPush(admin, {
+          body: kind === 'self' ? '새 참여자가 본인 프로필을 등록했어요.' : '소개자가 새 후보를 등록했어요.',
+          url: '/people',
+        })
+      } catch { /* intentionally ignored */ }
+      const personId = Number(result.person_id)
+      return response(headers, 200, {
+        registered: true, kind, personId,
+        public: decision === 'approved',
+        registration: registrationStatus(kind, Number(result.registered_count ?? status.registeredCount + 1),
+          kind === 'self' ? personId : visitor!.personId),
+      })
+    }
+
+    // A visitor edits or withdraws their own profile through the existing consent
+    // page. The pass's person is trusted: it is set only by the visitor's own
+    // registration or by the admin linking the visitor to that person.
+    if (payload.action === 'my-profile-link') {
+      const denied = () => failure(headers, 403, '이 링크로 수정할 수 있는 내 프로필이 없어요.')
+      if (!visitor!.requestId || visitor!.personId === null) return denied()
+      const { data: own, error: ownError } = await admin.from('people').select('id')
+        .eq('id', visitor!.personId).maybeSingle()
+      if (ownError) throw ownError
+      if (!own) return denied()
+      const { data: consent, error: consentError } = await admin.from('guest_profile_consents')
+        .select('secret_nonce').eq('person_id', own.id).maybeSingle()
+      if (consentError) throw consentError
+      if (!consent?.secret_nonce) return denied()
+      return response(headers, 200, {
+        path: '/consent/' + own.id + '-' + await consentLinkCode(Number(own.id), consent.secret_nonce),
+      })
+    }
+
+    // People this pass registered, newest first. No photos, no match history.
+    if (payload.action === 'my-people') {
+      const people = await ownedPeople(admin, visitor!.passId)
+      const consents = await consentFacts(admin, people.map(p => Number(p.id)))
+      const listed = people.length
+        ? new Set((await approvedPeople(admin)).map(p => p.id)) : new Set<number>()
+      return response(headers, 200, { people: people.map(p => {
+        const consent = consents.get(Number(p.id)) ?? null
+        return {
+          id: Number(p.id), name: p.name ?? '', ...publicProfile(p),
+          status: p.status, createdAt: p.created_at,
+          editable: introducerCanEdit(consent),
+          state: registeredPersonState(p.status, consent, listed.has(Number(p.id))),
+        }
+      }) })
+    }
+
+    // Consent link of one registered person, to forward to that person.
+    if (payload.action === 'my-person-link') {
+      const personId = parsePersonId(payload.personId)
+      if (!personId) return failure(headers, 400, '대상을 확인해 주세요.')
+      const [own] = await ownedPeople(admin, visitor!.passId, personId)
+      if (!own) return failure(headers, 404, '내가 등록한 사람을 찾을 수 없어요.')
+      const consent = (await consentFacts(admin, [personId])).get(personId) as
+        { secret_nonce?: string } | undefined
+      if (!consent?.secret_nonce) return failure(headers, 404, '이 사람의 동의 링크가 아직 없어요. 주선자에게 알려주세요.')
+      if (!await withinRateLimit(admin, 'person-link', visitor!.passId, PERSON_LINK_LIMIT)) {
+        return failure(headers, 429, '요청이 많아요. 잠시 후 다시 시도해 주세요.')
+      }
+      return response(headers, 200, {
+        path: '/consent/' + personId + '-' + await consentLinkCode(personId, consent.secret_nonce),
+        // The introducer's own request name, for the share message they send.
+        fromName: visitor!.name,
+      })
+    }
+
+    // Correct a registered person's profile until that person decides; the
+    // RPC re-checks ownership and the pending state under row locks.
+    if (payload.action === 'update-my-person') {
+      const personId = parsePersonId(payload.personId)
+      if (!personId) return failure(headers, 400, '대상을 확인해 주세요.')
+      const profile = parseRegistrationProfile(payload.profile)
+      if (!profile) return failure(headers, 400, '이름·성별과 프로필 입력값을 확인해 주세요.')
+      const draft: PublicPerson = {
+        id: personId, gender: profile.gender, year: profile.year, height: profile.height,
+        location: profile.location, job: profile.job, is_direct: false,
+        ideal_type: profile.ideal_type, note: profile.note, sort_order: null,
+      }
+      const { data, error: updateError } = await admin.rpc('update_guest_registered_person', {
+        p_pass_id: visitor!.passId, p_person_id: personId,
+        p_name: profile.name, p_profile: publicProfile(draft),
+      })
+      if (updateError) return failure(headers, 503, '프로필을 저장하지 못했어요. 잠시 후 다시 시도해 주세요.')
+      const result = (data ?? {}) as { updated?: boolean; error?: string }
+      if (result.error || !result.updated) {
+        const [code, message] = myPersonFailures[result.error ?? ''] ?? [503, '프로필을 저장하지 못했어요.']
+        return failure(headers, code, message)
+      }
+      return response(headers, 200, { updated: true, personId })
+    }
+
+    // Pause or resume introducing a registered person. Any other status the
+    // admin set (e.g. '휴식중') is left alone.
+    if (payload.action === 'set-my-person-active') {
+      const personId = parsePersonId(payload.personId)
+      if (!personId || typeof payload.active !== 'boolean') return failure(headers, 400, '대상과 상태를 확인해 주세요.')
+      const status = payload.active ? '활성' : '비활성'
+      const { data: changed, error: updateError } = await admin.from('people')
+        .update({ status }).eq('id', personId).eq('registered_by_pass_id', visitor!.passId)
+        .in('status', ['활성', '비활성']).select('id,status').maybeSingle()
+      if (updateError) throw updateError
+      if (!changed) {
+        const [own] = await ownedPeople(admin, visitor!.passId, personId)
+        if (!own) return failure(headers, 404, '내가 등록한 사람을 찾을 수 없어요.')
+        return failure(headers, 409, '주선자가 상태를 따로 정해 두어서 바꿀 수 없어요. 주선자에게 문의해 주세요.')
+      }
+      return response(headers, 200, { personId, status: changed.status })
+    }
+
+    // Interest others sent to my own candidate profile (self-registered or
+    // consent-link pass). Only the person themself sees and answers it; an
+    // introducer never sees interest sent to the people they registered.
+    // The requester is never identified; only an already-public profile is shown.
+    if (payload.action === 'received-interests') {
+      const registeredNames = new Map<number, string>()
+      if (visitor!.personId === null) return response(headers, 200, { interests: [] })
+      const ids = [visitor!.personId]
+      const { data: choices, error: choiceError } = await admin.from('guest_interest_choices')
+        .select('request_id,person_id,response').in('person_id', ids).limit(1000)
+      if (choiceError) throw choiceError
+      const requestIds = [...new Set((choices ?? []).map(c => String(c.request_id)))]
+      const { data: requests, error: requestError } = requestIds.length
+        ? await admin.from('guest_interest_requests')
+          .select('id,applicant_kind,applicant_person_id,status,created_at')
+          .in('id', requestIds).neq('status', 'closed')
+        : { data: [], error: null }
+      if (requestError) throw requestError
+      const publicProfiles = new Map((await approvedPeople(admin))
+        .map(p => [p.id, publicProfile(p) as Record<string, unknown>]))
+      return response(headers, 200, { interests: buildReceivedInterests({
+        choices: choices ?? [], requests: requests ?? [],
+        selfPersonId: visitor!.personId, registeredNames, publicProfiles,
+      }) })
+    }
+
+    if (payload.action === 'respond-interest') {
+      const requestId = parseUuid(payload.requestId)
+      const personId = parsePersonId(payload.personId)
+      const answer = parseInterestResponse(payload.response)
+      if (!requestId || !personId || !answer) return failure(headers, 400, '응답을 확인해 주세요.')
+      // Only the person themself answers; introducers cannot answer for others.
+      if (visitor!.personId === null || personId !== visitor!.personId) {
+        return failure(headers, 403, '이 관심 신청에는 응답할 수 없어요.')
+      }
+      const { data, error: respondError } = await admin.rpc('respond_guest_interest', {
+        p_request_id: requestId, p_person_id: personId, p_response: answer,
+        p_responded_by: 'person', p_pass_id: visitor!.passId,
+      })
+      if (respondError) return failure(headers, 503, '응답을 저장하지 못했어요. 잠시 후 다시 시도해 주세요.')
+      const result = (data ?? {}) as { changed?: boolean; response?: string; error?: string }
+      if (result.error || typeof result.changed !== 'boolean') {
+        const [code, message] = respondFailures[result.error ?? ''] ?? [503, '응답을 저장하지 못했어요.']
+        return failure(headers, code, message)
+      }
+      if (result.changed) {
+        // Best effort: the answer is already saved even if the history update fails.
+        try { await syncDeclinedMatch(admin, requestId, personId, answer) } catch { /* ignored */ }
+        try { await sendPush(admin, { body: '관심 신청에 응답이 도착했어요.', url: '/requests' }) }
+        catch { /* intentionally ignored */ }
+      }
+      return response(headers, 200, { requestId, personId, response: answer, changed: result.changed })
     }
 
     if (payload.action === 'submit') {
@@ -497,6 +873,9 @@ Deno.serve(async request => {
           new Set(personIds).size !== personIds.length) {
         return failure(headers, 400, '닉네임과 관심 후보를 확인해 주세요.')
       }
+      // Interest is always sent by the person themself, never on someone's behalf.
+      const applicantPersonId = visitor!.personId
+      const approved = await approvedPeople(admin)
       // Deduplicate only identical submissions from the same browser; the
       // public URL remains shared and has no total submission quota.
       const visitorId = typeof payload.visitorId === 'string'
@@ -509,13 +888,14 @@ Deno.serve(async request => {
           ]))
         : null
       // Old frontends without a visitor ID still work with null fingerprint.
-      const approvedIds = new Set((await visiblePeopleForVisitor(admin, visitor!.personId)).map(p => p.id))
+      // The applicant's own profile and their matched partners are not selectable.
+      const approvedIds = new Set((await visiblePeopleForVisitor(admin, applicantPersonId, approved)).map(p => p.id))
       if (!personIds.every((id: number) => approvedIds.has(id))) {
         return failure(headers, 400, '현재 선택할 수 없는 후보가 있어요. 목록을 새로고침해 주세요.')
       }
       const { data: created, error: insertError } = await admin.from('guest_interest_requests')
         .insert({ link_id: link.id, nickname, applicant_kind: kind,
-          applicant_person_id: visitor!.personId,
+          applicant_person_id: applicantPersonId,
           submission_fingerprint: submissionFingerprint }).select('id').single()
       if (insertError?.code === '23505' && submissionFingerprint) {
         return failure(headers, 409, '이미 같은 내용으로 신청했어요. 다른 후보를 선택해 주세요.')
@@ -542,6 +922,68 @@ Deno.serve(async request => {
       return response(headers, 200, { people: people.map(p => ({
         id: p.id, sort_order: p.sort_order, ...publicProfile(p),
       })) })
+    }
+
+    // Administrator-only labels for people registered by visitors, keyed by
+    // people.registered_by_pass_id (the admin reads that column via RLS).
+    if (payload.action === 'admin-registrants') {
+      const { data: owned, error: ownedError } = await admin.from('people')
+        .select('registered_by_pass_id').not('registered_by_pass_id', 'is', null)
+      if (ownedError) return failure(headers, 503, '등록한 사람 정보를 불러오지 못했어요.')
+      const passIds = [...new Set((owned ?? []).map(row => String(row.registered_by_pass_id)))]
+      if (!passIds.length) return response(headers, 200, { registrants: {} })
+      const { data: passes, error: passError } = await admin.from('guest_access_passes')
+        .select('id,request_id,revoked_at').in('id', passIds)
+      if (passError) return failure(headers, 503, '등록한 사람 정보를 불러오지 못했어요.')
+      const requestIds = (passes ?? []).map(p => p.request_id).filter((id): id is string => Boolean(id))
+      const { data: requests, error: requestError } = requestIds.length
+        ? await admin.from('guest_access_requests')
+          .select('id,visitor_name,applicant_kind,referrer_id,referrer_note').in('id', requestIds)
+        : { data: [], error: null }
+      if (requestError) return failure(headers, 503, '등록한 사람 정보를 불러오지 못했어요.')
+      const referrerIds = [...new Set((requests ?? []).map(r => r.referrer_id)
+        .filter((id): id is string => Boolean(id)))]
+      const { data: referrers, error: referrerError } = referrerIds.length
+        ? await admin.from('guest_referrers').select('id,name').in('id', referrerIds)
+        : { data: [], error: null }
+      if (referrerError) return failure(headers, 503, '등록한 사람 정보를 불러오지 못했어요.')
+      const requestById = new Map((requests ?? []).map(r => [r.id, r]))
+      const referrerById = new Map((referrers ?? []).map(r => [r.id, r.name]))
+      const registrants: Record<string, unknown> = {}
+      for (const pass of passes ?? []) {
+        const request = pass.request_id ? requestById.get(pass.request_id) : undefined
+        registrants[pass.id] = {
+          request_id: pass.request_id,
+          visitor_name: request?.visitor_name ?? null,
+          applicant_kind: request?.applicant_kind ?? null,
+          referrer_name: request?.referrer_id ? referrerById.get(request.referrer_id) ?? null : null,
+          referrer_note: request?.referrer_note ?? null,
+          revoked_at: pass.revoked_at,
+        }
+      }
+      return response(headers, 200, { registrants })
+    }
+
+    // Administrator answers for a chosen person (e.g. nobody reachable owns them).
+    if (payload.action === 'admin-respond-interest') {
+      const requestId = parseUuid(payload.requestId)
+      const personId = parsePersonId(payload.personId)
+      const answer = parseInterestResponse(payload.response)
+      if (!requestId || !personId || !answer) return failure(headers, 400, '응답을 확인해 주세요.')
+      const { data, error: respondError } = await admin.rpc('respond_guest_interest', {
+        p_request_id: requestId, p_person_id: personId, p_response: answer,
+        p_responded_by: 'admin', p_pass_id: null,
+      })
+      if (respondError) return failure(headers, 503, '응답을 저장하지 못했어요. 마이그레이션 적용 상태를 확인해 주세요.')
+      const result = (data ?? {}) as { changed?: boolean; error?: string }
+      if (result.error || typeof result.changed !== 'boolean') {
+        const [code, message] = respondFailures[result.error ?? ''] ?? [503, '응답을 저장하지 못했어요.']
+        return failure(headers, code, message)
+      }
+      if (result.changed) {
+        try { await syncDeclinedMatch(admin, requestId, personId, answer) } catch { /* ignored */ }
+      }
+      return response(headers, 200, { requestId, personId, response: answer, changed: result.changed })
     }
 
     if (payload.action === 'get-access-status') {

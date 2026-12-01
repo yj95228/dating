@@ -1,7 +1,13 @@
 import { Fragment, useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
-import { supabase } from '@/lib/supabase'
+import { guestFn, supabase } from '@/lib/supabase'
 import { S } from '@/styles'
+import GuestRegisterForm from '@/components/GuestRegisterForm'
+import GuestMyPeople from '@/components/GuestMyPeople'
+import GuestReceivedInterests, { type ReceivedInterest } from '@/components/GuestReceivedInterests'
+import GuestPersonSummary from '@/components/GuestPersonSummary'
+import { callGuestShare } from '@/lib/guestShare'
+import { parseRegistration, type Registration } from '@/lib/guestProfile'
 
 type GuestPerson = {
   id: number
@@ -14,6 +20,7 @@ type GuestPerson = {
   job: string | null
   public_ideal_type: string
   public_traits: string
+  mine?: boolean
 }
 
 const errorMessage = (data: unknown, fallback: string) =>
@@ -22,6 +29,8 @@ const errorMessage = (data: unknown, fallback: string) =>
 
 const ACCESS_STORAGE = 'dating-guest-personal-v1'
 const DEVICE_STORAGE = 'dating-guest-device-v1'
+// Stored as the request's referrer note when the visitor got the link from the operator.
+const OPERATOR_REFERRER = '운영자 직접'
 const newDeviceSecret = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('')
 
@@ -55,6 +64,12 @@ const failureText = async (error: unknown, fallback: string) => {
   } catch { return fallback }
 }
 
+// Optional extras must never block the list, so failures resolve to null/empty.
+const fetchInterests = async (deviceKey: string): Promise<ReceivedInterest[] | null> => {
+  const result = await callGuestShare<{ interests?: ReceivedInterest[] }>(deviceKey, 'received-interests')
+  return result.ok && Array.isArray(result.data.interests) ? result.data.interests : null
+}
+
 export default function GuestBrowsePage() {
 
   const [people, setPeople] = useState<GuestPerson[]>([])
@@ -62,7 +77,10 @@ export default function GuestBrowsePage() {
   const [genderFilter, setGenderFilter] = useState<'all' | 'male' | 'female'>('all')
   const [loading, setLoading] = useState(true)
   const [sending, setSending] = useState(false)
-  const [step, setStep] = useState<'browse' | 'apply' | 'done'>('browse')
+  const [step, setStep] = useState<'browse' | 'apply' | 'done' | 'register' | 'mine' | 'received'>('browse')
+  const [registration, setRegistration] = useState<Registration | null>(null)
+  const [profileBusy, setProfileBusy] = useState(false)
+  const [interests, setInterests] = useState<ReceivedInterest[] | null>(null)
   const [error, setError] = useState('')
   const [inviteToken] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get('invite') ?? '')
   const [accessToken, setAccessToken] = useState(() => {
@@ -85,6 +103,8 @@ export default function GuestBrowsePage() {
   const [needsCode, setNeedsCode] = useState(false)
   const [visitorName, setVisitorName] = useState('')
   const [referrerName, setReferrerName] = useState('')
+  // Most visitors get the link from the operator directly; typing a name is only for others.
+  const [fromOperator, setFromOperator] = useState(true)
   const [applicantKind, setApplicantKind] = useState<'candidate' | 'introducer'>('candidate')
   const [accessState, setAccessState] = useState<'checking' | 'pending' | 'approved' | 'rejected'>('checking')
   const [visitorId] = useState(getVisitorId)
@@ -98,6 +118,13 @@ export default function GuestBrowsePage() {
       window.history.replaceState(null, '', window.location.pathname + window.location.search)
     }
   }, [])
+
+  // Received interest is only for the person themself (self or consent-link pass).
+  const loadExtras = async (key: string, kind: Registration['kind'], stale: () => boolean = () => false) => {
+    const received = kind === 'other' ? null : await fetchInterests(key)
+    if (stale()) return
+    setInterests(received)
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -115,7 +142,7 @@ export default function GuestBrowsePage() {
         setNeedsCode(false)
         if (accessToken) {
           // Pending visitors still keep their original request link; it cannot browse.
-          const { data: status, error: statusError } = await supabase.functions.invoke('guest-portal', {
+          const { data: status, error: statusError } = await supabase.functions.invoke(guestFn('guest-portal'), {
             body: { action: 'status', accessToken },
           })
           if (cancelled) return
@@ -132,7 +159,7 @@ export default function GuestBrowsePage() {
             return
           }
           setAccessState('approved')
-          const { data: check, error: checkError } = await supabase.functions.invoke('guest-share', {
+          const { data: check, error: checkError } = await supabase.functions.invoke(guestFn('guest-share'), {
             body: { action: 'device-check', linkKey: accessToken, deviceKey },
           })
           if (cancelled) return
@@ -145,7 +172,7 @@ export default function GuestBrowsePage() {
           }
           if (check.state === 'first') {
             const key = newDeviceSecret()
-            const { data: claimed, error: claimError } = await supabase.functions.invoke('guest-share', {
+            const { data: claimed, error: claimError } = await supabase.functions.invoke(guestFn('guest-share'), {
               body: { action: 'device-enroll', linkKey: accessToken, deviceKey: key },
             })
             if (cancelled) return
@@ -169,7 +196,7 @@ export default function GuestBrowsePage() {
           }
           if (check.state !== 'ready') throw Error('브라우저 인증 상태가 올바르지 않아요.')
         } else {
-          const { data: verified, error: verifyError } = await supabase.functions.invoke('guest-share', {
+          const { data: verified, error: verifyError } = await supabase.functions.invoke(guestFn('guest-share'), {
             body: { action: 'device-verify', deviceKey },
           })
           if (cancelled) return
@@ -184,7 +211,7 @@ export default function GuestBrowsePage() {
         }
         setBrowserState('ready')
         setAccessState('approved')
-        const { data, error: invokeError } = await supabase.functions.invoke('guest-share', {
+        const { data, error: invokeError } = await supabase.functions.invoke(guestFn('guest-share'), {
           body: { action: 'browse', token: 'public', accessToken: deviceKey },
         })
         if (cancelled) return
@@ -196,8 +223,11 @@ export default function GuestBrowsePage() {
             '프로필을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.')))
         } else {
           setPeople(data.people as GuestPerson[])
+          const parsed = parseRegistration(data.registration)
+          setRegistration(parsed)
           setNeedsCode(false)
           setError('')
+          void loadExtras(deviceKey, parsed?.kind ?? null, () => cancelled)
         }
       } catch (cause) {
         if (!cancelled) setError(cause instanceof Error ? cause.message
@@ -212,7 +242,7 @@ export default function GuestBrowsePage() {
     if (!pairCode || !pairingKey) return
     let active = true
     const timer = window.setInterval(() => {
-      void supabase.functions.invoke('guest-share', {
+      void supabase.functions.invoke(guestFn('guest-share'), {
         body: { action: 'device-verify', deviceKey: pairingKey },
       }).then(({ data, error }) => {
         if (!active || error || data?.state !== 'ready') return
@@ -235,7 +265,7 @@ export default function GuestBrowsePage() {
     setError('')
     try {
       const key = newDeviceSecret()
-      const { data, error: requestError } = await supabase.functions.invoke('guest-share', {
+      const { data, error: requestError } = await supabase.functions.invoke(guestFn('guest-share'), {
         body: { action: 'device-start', linkKey: accessToken, deviceKey: key },
       })
       if (requestError || typeof data?.code !== 'string') {
@@ -253,7 +283,7 @@ export default function GuestBrowsePage() {
     setPairBusy(true)
     setPairNotice('')
     try {
-      const { data, error: approvalError } = await supabase.functions.invoke('guest-share', {
+      const { data, error: approvalError } = await supabase.functions.invoke(guestFn('guest-share'), {
         body: { action: 'device-confirm', deviceKey, code: approvalCode.replace(/\s/g, '') },
       })
       if (approvalError || data?.linked !== true) {
@@ -285,13 +315,13 @@ export default function GuestBrowsePage() {
 
   const unlock = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (authBusy || !visitorName.trim() || (!inviteToken && !referrerName.trim())) return
+    if (authBusy || !visitorName.trim() || (!inviteToken && !fromOperator && !referrerName.trim())) return
     setAuthBusy(true)
     setError('')
     try {
-      const { data, error: invokeError } = await supabase.functions.invoke('guest-portal', {
+      const { data, error: invokeError } = await supabase.functions.invoke(guestFn('guest-portal'), {
         body: { action: 'request', name: visitorName.trim(), kind: applicantKind,
-          referrerName: referrerName.trim(), inviteToken },
+          referrerName: fromOperator ? OPERATOR_REFERRER : referrerName.trim(), inviteToken },
       })
       if (invokeError || typeof data?.accessToken !== 'string') {
         throw new Error(await failureText(invokeError,
@@ -304,6 +334,42 @@ export default function GuestBrowsePage() {
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : '신청을 저장하지 못했어요.')
     } finally { setAuthBusy(false) }
+  }
+
+  // Re-reads the list without the loading screen, so the registration flow stays on screen.
+  const refreshBrowse = async () => {
+    if (!deviceKey) return
+    try {
+      const { data, error: invokeError } = await supabase.functions.invoke(guestFn('guest-share'), {
+        body: { action: 'browse', token: 'public', accessToken: deviceKey },
+      })
+      if (invokeError || !Array.isArray(data?.people)) return
+      setPeople(data.people as GuestPerson[])
+      const parsed = parseRegistration(data.registration)
+      setRegistration(parsed)
+      setSelected(current => current.filter(id =>
+        (data.people as GuestPerson[]).some(person => person.id === id && !person.mine)))
+      await loadExtras(deviceKey, parsed?.kind ?? null)
+    } catch { /* The next full load will retry. */ }
+  }
+
+  // A self-registered visitor edits, hides or withdraws on their own consent page.
+  const openMyProfile = async () => {
+    if (!deviceKey || profileBusy) return
+    setProfileBusy(true)
+    setError('')
+    try {
+      const { data, error: invokeError } = await supabase.functions.invoke(guestFn('guest-share'), {
+        body: { action: 'my-profile-link', token: 'public', accessToken: deviceKey },
+      })
+      if (invokeError || typeof data?.path !== 'string' || !data.path.startsWith('/consent/')) {
+        setError('내 프로필을 열지 못했어요. 잠시 후 다시 시도해 주세요.')
+        return
+      }
+      window.location.assign(data.path)
+    } catch {
+      setError('연결이 원활하지 않아요. 다시 시도해 주세요.')
+    } finally { setProfileBusy(false) }
   }
 
   const toggle = (id: number) => {
@@ -330,7 +396,7 @@ export default function GuestBrowsePage() {
     setSending(true)
     setError('')
     try {
-      const { data, error: invokeError } = await supabase.functions.invoke('guest-share', {
+      const { data, error: invokeError } = await supabase.functions.invoke(guestFn('guest-share'), {
         body: { action: 'submit', token: 'public', accessToken: deviceKey,
           personIds: selected, visitorId },
       })
@@ -398,13 +464,31 @@ export default function GuestBrowsePage() {
               소개 링크를 통해 오셨네요. 소개해 준 사람은 자동으로 기록돼요.
             </p>
           ) : (
-            <>
-              <label htmlFor="guest-referrer" style={{ display: 'block', fontSize: 13,
-                margin: '16px 0 7px' }}>소개해 준 사람</label>
-              <input id="guest-referrer" maxLength={100} value={referrerName}
-                onChange={event => setReferrerName(event.target.value)}
-                placeholder="예: 김지영 (대학교 친구)" style={S.input} />
-            </>
+            <fieldset style={{ border: 'none', padding: 0, margin: '16px 0 0' }}>
+              <legend style={{ fontSize: 13, marginBottom: 7, padding: 0 }}>이 링크는 누구에게 받았나요?</legend>
+              <div style={{ display: 'flex', gap: 8 }}>
+                {([[true, '운영자에게 직접'], [false, '다른 사람에게']] as const).map(([value, label]) => (
+                  <button key={label} type="button" aria-pressed={fromOperator === value}
+                    onClick={() => setFromOperator(value)}
+                    style={{ flex: 1, padding: '10px 0', borderRadius: 10, fontSize: 13,
+                      fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer',
+                      border: `1px solid ${fromOperator === value ? '#c4b5fd' : 'rgba(255,255,255,0.12)'}`,
+                      background: fromOperator === value ? 'rgba(196,181,253,0.18)' : 'transparent',
+                      color: fromOperator === value ? '#fff' : 'rgba(255,255,255,0.6)' }}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {!fromOperator && (
+                <>
+                  <label htmlFor="guest-referrer" style={{ display: 'block', fontSize: 13,
+                    margin: '12px 0 7px' }}>소개해 준 사람</label>
+                  <input id="guest-referrer" maxLength={100} value={referrerName}
+                    onChange={event => setReferrerName(event.target.value)}
+                    placeholder="예: 김지영 (대학교 친구)" style={S.input} />
+                </>
+              )}
+            </fieldset>
           )}
           <p style={{ fontSize: 12, lineHeight: 1.7, color: '#a9a3c9' }}>
             입력한 이름과 소개 경로는 이용 승인과 소개팅 연결을 위해 운영자가 확인해요.
@@ -415,7 +499,7 @@ export default function GuestBrowsePage() {
             소개팅이 잘되면 주선자에게 소소한 보답도 환영이에요 😊
           </p>
           {error && <p role="alert" style={{ color: '#f87171', fontSize: 13 }}>{error}</p>}
-          <button type="submit" disabled={!visitorName.trim() || (!inviteToken && !referrerName.trim()) || authBusy}
+          <button type="submit" disabled={!visitorName.trim() || (!inviteToken && !fromOperator && !referrerName.trim()) || authBusy}
             style={{ ...S.btnPrimary, width: '100%', marginTop: 10 }}>
             {authBusy ? '신청 중...' : '이용 신청하기'}
           </button>
@@ -482,7 +566,26 @@ export default function GuestBrowsePage() {
           <h2 style={{ fontSize: 20 }}>관심 신청을 보냈어요!</h2>
           <p style={{ color: '#a9a3c9', fontSize: 14 }}>관리자가 확인한 뒤 직접 소개를 연결할 거예요.</p>
           <p style={{ color: '#a9a3c9', fontSize: 12 }}>이 화면에서는 별도 연락처를 수집하지 않아요.</p>
+          <button type="button" style={{ ...S.btnPrimary, width: '100%', marginTop: 18 }}
+            onClick={() => { setSelected([]); setError(''); setStep('browse'); void refreshBrowse() }}>
+            다른 프로필 더 보기
+          </button>
         </div>
+      ) : step === 'register' && registration?.kind ? (
+        <GuestRegisterForm kind={registration.kind} deviceKey={deviceKey} visitorName={visitorName}
+          onShowMyPeople={() => { setError(''); setStep('mine') }}
+          onRegistered={next => { if (next) setRegistration(next); void refreshBrowse() }}
+          onRefresh={() => void refreshBrowse()}
+          onClose={() => { setError(''); setStep('browse') }} />
+      ) : step === 'mine' && registration?.kind === 'other' ? (
+        <GuestMyPeople deviceKey={deviceKey} visitorName={visitorName}
+          onBack={() => { setError(''); setStep('browse') }}
+          onChanged={() => void refreshBrowse()}
+          onRegisterMore={registration.canRegister ? () => setStep('register') : undefined} />
+      ) : step === 'received' && interests ? (
+        <GuestReceivedInterests deviceKey={deviceKey} interests={interests}
+          onBack={() => { setError(''); setStep('browse') }}
+          onReload={async () => { const next = await fetchInterests(deviceKey); if (next) setInterests(next) }} />
       ) : loading ? (
         <p role="status" style={{ color: '#a9a3c9', fontSize: 13, lineHeight: 1.85,
           margin: '24px 0 26px', padding: '12px 2px' }}>프로필을 불러오는 중...</p>
@@ -513,6 +616,75 @@ export default function GuestBrowsePage() {
               친구에게는 개인 인증 정보가 없는 일반 소개팅 링크가 전달돼요.
             </p>
           </section>
+          {registration?.kind && (registration.kind === 'other'
+            || registration.canRegister || registration.hasSelfProfile) && (
+            <section style={{ ...S.card, padding: 16, marginBottom: 16 }}>
+              {registration.kind === 'self' && registration.hasSelfProfile ? (
+                <>
+                  <p role="status" style={{ margin: 0, fontSize: 13, fontWeight: 700,
+                    color: '#a7f3d0', lineHeight: 1.7 }}>✓ 내 프로필 등록 완료</p>
+                  <button type="button" className="btn-outline" disabled={profileBusy}
+                    onClick={() => void openMyProfile()}
+                    style={{ display: 'block', width: '100%', padding: '12px 14px',
+                      fontSize: 14, marginTop: 10 }}>
+                    {profileBusy ? '여는 중...' : '✏️ 내 프로필 보기·수정'}
+                  </button>
+                  <p style={{ fontSize: 12, color: '#a9a3c9', lineHeight: 1.8, margin: '10px 2px 0' }}>
+                    내용 수정, 공개 여부 변경, 삭제 요청을 할 수 있어요.
+                  </p>
+                </>
+              ) : registration.canRegister ? (
+                <>
+                  <button type="button" className="btn-outline"
+                    onClick={() => { setError(''); setStep('register') }}
+                    style={{ display: 'block', width: '100%', padding: '12px 14px', fontSize: 14 }}>
+                    {registration.kind === 'self' ? '✍️ 내 프로필 올리기'
+                      : `✍️ 소개할 사람 올리기 (${registration.registeredCount}/${registration.limit}명 등록)`}
+                  </button>
+                  {registration.kind === 'other' && (
+                    <button type="button" className="btn-outline"
+                      onClick={() => { setError(''); setStep('mine') }}
+                      style={{ display: 'block', width: '100%', padding: '12px 14px',
+                        fontSize: 14, marginTop: 10 }}>
+                      🙋 내가 올린 사람들 ({registration.registeredCount}명)
+                    </button>
+                  )}
+                  <p style={{ fontSize: 12, color: '#a9a3c9', lineHeight: 1.8, margin: '10px 2px 0' }}>
+                    {registration.kind === 'self'
+                      ? '공개에 동의하면 프로필을 다른 참여자가 볼 수 있어요. 이름과 사진은 공개되지 않아요.'
+                      : '등록한 뒤 본인이 직접 확인해야 다른 사람에게 보여요.'}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p style={{ margin: 0, fontSize: 13, color: '#a9a3c9', lineHeight: 1.7 }}>
+                    소개할 사람을 모두 등록했어요 ({registration.registeredCount}/{registration.limit}명)
+                  </p>
+                  <button type="button" className="btn-outline"
+                    onClick={() => { setError(''); setStep('mine') }}
+                    style={{ display: 'block', width: '100%', padding: '12px 14px',
+                      fontSize: 14, marginTop: 10 }}>
+                    🙋 내가 올린 사람들 ({registration.registeredCount}명)
+                  </button>
+                </>
+              )}
+            </section>
+          )}
+          {interests && interests.length > 0 && (
+            <button type="button" className="btn-outline"
+              onClick={() => { setError(''); setStep('received') }}
+              style={{ display: 'block', width: '100%', padding: '13px 14px', fontSize: 14,
+                marginBottom: 16, textAlign: 'left' }}>
+              💌 받은 관심
+              {interests.filter(item => item.response === 'pending').length > 0 && (
+                <span style={{ marginLeft: 8, padding: '2px 8px', borderRadius: 10, fontSize: 12,
+                  fontWeight: 700, background: '#f472b6', color: '#1a1830' }}>
+                  {interests.filter(item => item.response === 'pending').length}
+                </span>
+              )}
+              <span style={{ float: 'right', color: '#c4b5fd' }}>›</span>
+            </button>
+          )}
           <details style={{ ...S.card, padding: 14, marginBottom: 16 }}>
             <summary style={{ fontSize: 13, cursor: 'pointer', color: '#c4b5fd' }}>
               🔐 PC·다른 브라우저 연결
@@ -593,6 +765,17 @@ export default function GuestBrowsePage() {
                     )}
                   </section>
                 )}
+                {p.mine ? (
+                  <div style={{ display: 'block', width: '100%', marginBottom: 10, padding: '15px 12px',
+                    background: 'rgba(255,255,255,0.025)', color: '#f1f0ff',
+                    border: '1px dashed rgba(255,255,255,0.18)', borderRadius: 14,
+                    boxSizing: 'border-box' }}>
+                    <span style={{ display: 'inline-block', marginBottom: 10, padding: '2px 9px',
+                      borderRadius: 10, fontSize: 11, fontWeight: 700,
+                      background: 'rgba(196,181,253,0.18)', color: '#ddd6fe' }}>내가 올린 사람</span>
+                    <GuestPersonSummary p={p} />
+                  </div>
+                ) : (
                 <button type="button" onClick={() => toggle(p.id)}
                   aria-pressed={active}
                   aria-label={`${p.gender === 'male' ? '남자' : '여자'} · ${p.year ? `${p.year}년생` : '프로필'} · ${active ? '관심 선택됨' : '관심 선택하기'}`}
@@ -601,58 +784,13 @@ export default function GuestBrowsePage() {
                     background: 'rgba(255,255,255,0.045)', color: '#f1f0ff',
                     border: `1px solid ${active ? '#c4b5fd' : 'rgba(255,255,255,0.12)'}`,
                     borderRadius: 14 }}>
-                  <span style={{ display: 'grid', gridTemplateColumns: '52px minmax(0,1fr) 26px',
-                    columnGap: 10, alignItems: 'center' }}>
-                    <span aria-hidden="true" style={{ display: 'flex', alignItems: 'center',
-                      justifyContent: 'center', justifySelf: 'center',
-                      width: 42, height: 42, borderRadius: '50%',
-                      fontSize: 19, fontWeight: 700, lineHeight: 1,
-                      color: p.gender === 'male' ? '#a5b4fc' : '#f9a8d4',
-                      background: p.gender === 'male' ? 'rgba(99,102,241,0.2)' : 'rgba(236,72,153,0.2)' }}>
-                      {p.gender === 'male' ? '남' : '여'}
-                    </span>
-                    <span style={{ minWidth: 0 }}>
-                      <strong style={{ display: 'block', fontSize: 15 }}>
-                        {p.year ? `${p.year}년생` : '프로필'}
-                      </strong>
-                      <span style={{ color: '#a9a3c9', fontSize: 12, display: 'block',
-                        marginTop: 3, overflowWrap: 'anywhere' }}>
-                        {[p.height && `${p.height}cm`, p.location, p.job].filter(Boolean).join(' · ')}
-                      </span>
-                    </span>
+                  <GuestPersonSummary p={p} trailing={
                     <span aria-hidden="true" style={{ justifySelf: 'end',
                       fontSize: 24, color: active ? '#f472b6' : '#a9a3c9' }}>
                       {active ? '♥' : '♡'}
-                    </span>
-                  </span>
-                  {(p.public_ideal_type?.trim() || p.public_traits?.trim()) && (
-                    <span style={{ display: 'grid', gridTemplateColumns: '52px minmax(0,1fr)',
-                      columnGap: 10, rowGap: 10, marginTop: 14, paddingTop: 12,
-                      borderTop: '1px solid rgba(255,255,255,0.08)',
-                      fontSize: 12, lineHeight: 1.7 }}>
-                      {p.public_ideal_type?.trim() && (
-                        <>
-                          <strong style={{ color: '#f0cce8', fontSize: 11, alignSelf: 'start',
-                            textAlign: 'center', paddingTop: 1 }}>💕 이상형</strong>
-                          <span style={{ color: '#f0cce8', whiteSpace: 'pre-wrap',
-                            minWidth: 0, overflowWrap: 'anywhere' }}>
-                            {p.public_ideal_type.trim()}
-                          </span>
-                        </>
-                      )}
-                      {p.public_traits?.trim() && (
-                        <>
-                          <strong style={{ color: '#cdc5e8', fontSize: 11, alignSelf: 'start',
-                            textAlign: 'center', paddingTop: 1 }}>✨ 특징</strong>
-                          <span style={{ color: '#cdc5e8', whiteSpace: 'pre-wrap',
-                            minWidth: 0, overflowWrap: 'anywhere' }}>
-                            {p.public_traits.trim()}
-                          </span>
-                        </>
-                      )}
-                    </span>
-                  )}
+                    </span>} />
                 </button>
+                )}
               </Fragment>
             )
           })}
