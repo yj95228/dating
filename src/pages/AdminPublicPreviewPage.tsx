@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { supabase } from '@/lib/supabase'
+import { useData } from '@/hooks/useData'
 import { S } from '@/styles'
 
 type PublicPerson = {
@@ -37,6 +38,8 @@ async function messageFrom(error: unknown): Promise<string> {
 
 export default function AdminPublicPreviewPage() {
   const navigate = useNavigate()
+  const { people: managedPeople } = useData()
+  const nameById = new Map(managedPeople.map(person => [person.id, person.name?.trim() || null]))
   const [people, setPeople] = useState<PublicPerson[]>([])
   const [gender, setGender] = useState<Gender>('all')
   const [loading, setLoading] = useState(true)
@@ -135,7 +138,7 @@ export default function AdminPublicPreviewPage() {
               )}
               <div style={{ padding: '15px 12px', marginBottom: 10, borderRadius: 14,
                 background: 'rgba(255,255,255,0.045)', border: '1px solid rgba(255,255,255,0.12)' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: '52px minmax(0,1fr)', alignItems: 'center', columnGap: 10 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '52px minmax(0,1fr) auto', alignItems: 'center', columnGap: 10 }}>
                   <div aria-hidden="true" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center',
                     width: 42, height: 42, borderRadius: '50%', fontSize: 19, fontWeight: 700,
                     color: p.gender === 'male' ? '#a5b4fc' : '#f9a8d4',
@@ -148,6 +151,14 @@ export default function AdminPublicPreviewPage() {
                       {[p.height && p.height + 'cm', p.location, p.job].filter(Boolean).join(' · ')}
                     </span>
                   </div>
+                  <button type="button" onClick={() => navigate('/people/' + p.id)}
+                    title="인물 상세로 이동"
+                    style={{ alignSelf: 'start', maxWidth: 110, padding: '4px 9px', borderRadius: 10, fontSize: 12,
+                      fontFamily: 'inherit', cursor: 'pointer', color: '#e9d5ff', whiteSpace: 'nowrap',
+                      overflow: 'hidden', textOverflow: 'ellipsis',
+                      border: '1px solid rgba(196,181,253,0.35)', background: 'rgba(168,85,247,0.12)' }}>
+                    {nameById.get(p.id) ?? `#${p.id}`} ›
+                  </button>
                 </div>
                 {(p.public_ideal_type?.trim() || p.public_traits?.trim()) && (
                   <div style={{ display: 'grid', gridTemplateColumns: '52px minmax(0,1fr)',
