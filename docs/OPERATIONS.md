@@ -138,6 +138,7 @@ npm run docs:check
 
 - `public.keepalive_ping()`은 개인정보 테이블을 읽지 않는 최소 권한의 `SECURITY INVOKER` 함수입니다. `anon` 역할에만 EXECUTE를 부여했으며, 공개용 API 키만 사용합니다.
 - `.github/workflows/supabase-keepalive.yml`이 GitHub Actions에서 매일 세 번 (한국시간 **09:17 / 15:17 / 21:17**) `POST /rest/v1/rpc/keepalive_ping`를 호출합니다.
+- 보조로 Vercel Cron(`vercel.json`)이 매일 한국시간 **12:30**에 `/api/keepalive`를 호출해 같은 RPC를 실행합니다. 저장소 활동과 무관하게 동작하므로 GitHub 예약 워크플로가 비활성화돼도 점검이 이어집니다. 실행 기록은 Vercel 프로젝트 **Settings → Cron Jobs**에서 확인합니다.
 - 점검 성공 시 반환값은 `true`입니다. 네트워크 오류나 응답 이상은 최대 3회 재시도한 뒤 작업을 실패 처리합니다.
 - 수동 점검: GitHub 저장소 **Actions → Supabase DB 정기 점검 → Run workflow**. 실행 기록이 녹색인지 확인합니다.
 - **Supabase Free 일시정지 방지를 보장하지 않습니다.** Supabase는 일주일간 실제 사용량이 너무 적으면 정지할 수 있으며, 확실한 방지는 유료 플랜뿐입니다.
