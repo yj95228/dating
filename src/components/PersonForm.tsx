@@ -4,6 +4,8 @@ import { readPersonDraft, writePersonDraft } from '@/lib/personDraft'
 
 interface PersonFormProps {
   initial?: PersonFormState | null
+  // Guest-registered people: the registrant wrote the profile fields and consented to them.
+  lockProfile?: boolean
   onSave: (form: PersonFormState) => Promise<void>
   draftUserId?: string
 }
@@ -85,7 +87,7 @@ const field = (label: string, children: React.ReactNode) => (
   </div>
 )
 
-export default function PersonForm({ initial, onSave, draftUserId }: PersonFormProps) {
+export default function PersonForm({ initial, onSave, draftUserId, lockProfile = false }: PersonFormProps) {
   const [form, setForm] = useState<PersonFormState>(() => {
     if (initial) return initial
     if (draftUserId) return readPersonDraft(draftUserId).form ?? defaultForm()
@@ -151,11 +153,16 @@ export default function PersonForm({ initial, onSave, draftUserId }: PersonFormP
 
   return (
     <div style={{ paddingBottom: 8 }}>
+      {lockProfile && (
+        <div role="note" style={{ fontSize: 12, color: '#fde68a', lineHeight: 1.7, marginBottom: 14 }}>
+          성별·출생년도·키·거주지·직장·이상형·특징은 등록한 사람이 직접 쓴 내용이라 바꾸면 본인 동의가 무효가 돼요.
+        </div>
+      )}
       {/* 성별 */}
       {field('성별',
         <div style={{ display: 'flex', gap: 8 }}>
           {(['male', 'female'] as const).map((g) => (
-            <button key={g} onClick={() => set('gender', g)}
+            <button key={g} disabled={lockProfile} onClick={() => set('gender', g)}
               style={{
                 flex: 1, padding: '10px 0', borderRadius: 12, border: '1px solid', fontWeight: 700, fontSize: 14, cursor: 'pointer', transition: 'all 0.15s', fontFamily: 'inherit',
                 borderColor: form.gender === g ? (g === 'male' ? '#818cf8' : '#f472b6') : 'rgba(255,255,255,0.1)',
@@ -238,19 +245,20 @@ export default function PersonForm({ initial, onSave, draftUserId }: PersonFormP
       ] as const).map(([label, key, type, ph]) =>
         field(label,
           <input type={type} placeholder={ph} value={form[key] ?? ''}
+            disabled={lockProfile && key !== 'name'}
             onChange={(e) => set(key, (e.target.value || null) as never)}
             className="input-field" />
         )
       )}
 
       {field('이상형 / 조건',
-        <textarea placeholder="원하는 스타일, 조건 등..." value={form.ideal_type ?? ''}
+        <textarea placeholder="원하는 스타일, 조건 등..." value={form.ideal_type ?? ''} disabled={lockProfile}
           onChange={(e) => set('ideal_type', e.target.value || null)}
           className="input-field" style={{ minHeight: 72, resize: 'vertical' }} />
       )}
 
       {field('특징 메모',
-        <textarea placeholder="성격, 특징, 기타 메모..." value={form.note ?? ''}
+        <textarea placeholder="성격, 특징, 기타 메모..." value={form.note ?? ''} disabled={lockProfile}
           onChange={(e) => set('note', e.target.value || null)}
           className="input-field" style={{ minHeight: 72, resize: 'vertical' }} />
       )}

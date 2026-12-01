@@ -436,6 +436,41 @@ const respondFailures: Record<string, [number, string]> = {
   'forbidden': [403, '이 관심 신청에는 응답할 수 없어요.'],
   'invalid': [400, '응답을 확인해 주세요.'],
 }
+// A declined interest is recorded in the admin's match history as '실패', which also
+// keeps the two people out of each other's lists (hideMatchedProfiles). Changing the
+// answer back to accepted removes only that automatic record. Needs a requester
+// profile of the opposite gender; otherwise there is no pair to record.
+const AUTO_DECLINE_NOTE = '관심 신청 거절 (자동 기록)'
+const syncDeclinedMatch = async (db: ReturnType<typeof adminClient>,
+  requestId: string, personId: number, answer: 'accepted' | 'declined') => {
+  const { data: request, error: requestError } = await db.from('guest_interest_requests')
+    .select('applicant_person_id').eq('id', requestId).maybeSingle()
+  if (requestError) throw requestError
+  const applicantId = request?.applicant_person_id ? Number(request.applicant_person_id) : null
+  if (!applicantId || applicantId === personId) return
+  const { data: pair, error: pairError } = await db.from('people')
+    .select('id,gender').in('id', [applicantId, personId])
+  if (pairError) throw pairError
+  const applicant = pair?.find(p => Number(p.id) === applicantId)
+  const chosen = pair?.find(p => Number(p.id) === personId)
+  if (!applicant || !chosen || applicant.gender === chosen.gender) return
+  const male_id = applicant.gender === 'male' ? applicantId : personId
+  const female_id = applicant.gender === 'male' ? personId : applicantId
+  const { data: existing, error: matchError } = await db.from('matches')
+    .select('id,result,note').eq('male_id', male_id).eq('female_id', female_id)
+  if (matchError) throw matchError
+  if (answer === 'declined') {
+    if (existing?.length) return
+    const { error } = await db.from('matches').insert({ male_id, female_id, result: '실패', note: AUTO_DECLINE_NOTE })
+    if (error) throw error
+    return
+  }
+  const auto = (existing ?? []).filter(m => m.note === AUTO_DECLINE_NOTE && m.result === '실패')
+  if (auto.length) {
+    const { error } = await db.from('matches').delete().in('id', auto.map(m => m.id))
+    if (error) throw error
+  }
+}
 const pairingCode = () => {
   const bytes = crypto.getRandomValues(new Uint32Array(1))
   return String(bytes[0] % 1_000_000_000).padStart(9, '0')
@@ -675,13 +710,14 @@ Deno.serve(async request => {
       })
     }
 
-    // A self-registered visitor edits or withdraws through the existing consent
-    // page. Only the request pass that registered that very person gets its link.
+    // A visitor edits or withdraws their own profile through the existing consent
+    // page. The pass's person is trusted: it is set only by the visitor's own
+    // registration or by the admin linking the visitor to that person.
     if (payload.action === 'my-profile-link') {
       const denied = () => failure(headers, 403, '이 링크로 수정할 수 있는 내 프로필이 없어요.')
       if (!visitor!.requestId || visitor!.personId === null) return denied()
       const { data: own, error: ownError } = await admin.from('people').select('id')
-        .eq('id', visitor!.personId).eq('registered_by_pass_id', visitor!.passId).maybeSingle()
+        .eq('id', visitor!.personId).maybeSingle()
       if (ownError) throw ownError
       if (!own) return denied()
       const { data: consent, error: consentError } = await admin.from('guest_profile_consents')
@@ -818,6 +854,8 @@ Deno.serve(async request => {
         return failure(headers, code, message)
       }
       if (result.changed) {
+        // Best effort: the answer is already saved even if the history update fails.
+        try { await syncDeclinedMatch(admin, requestId, personId, answer) } catch { /* ignored */ }
         try { await sendPush(admin, { body: '관심 신청에 응답이 도착했어요.', url: '/requests' }) }
         catch { /* intentionally ignored */ }
       }
@@ -941,6 +979,9 @@ Deno.serve(async request => {
       if (result.error || typeof result.changed !== 'boolean') {
         const [code, message] = respondFailures[result.error ?? ''] ?? [503, '응답을 저장하지 못했어요.']
         return failure(headers, code, message)
+      }
+      if (result.changed) {
+        try { await syncDeclinedMatch(admin, requestId, personId, answer) } catch { /* ignored */ }
       }
       return response(headers, 200, { requestId, personId, response: answer, changed: result.changed })
     }

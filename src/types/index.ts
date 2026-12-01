@@ -18,6 +18,17 @@ export interface Person {
   status: PersonStatus
   is_direct: boolean
   sort_order: number
+  // Pass id of the guest who registered this person; null when the admin did.
+  registered_by_pass_id: string | null
+}
+
+export interface Registrant {
+  request_id: string
+  visitor_name: string | null
+  applicant_kind: 'candidate' | 'introducer' | null
+  referrer_name: string | null
+  referrer_note: string | null
+  revoked_at: string | null
 }
 
 export interface Match {
@@ -29,9 +40,9 @@ export interface Match {
   note: string | null
 }
 
-export type PersonInsert = Omit<Person, 'id' | 'created_at' | 'sort_order'>
+export type PersonInsert = Omit<Person, 'id' | 'created_at' | 'sort_order' | 'registered_by_pass_id'>
 export type MatchInsert = Omit<Match, 'id' | 'created_at'>
-export type PersonFormState = Omit<Person, 'id' | 'created_at' | 'sort_order'>
+export type PersonFormState = Omit<Person, 'id' | 'created_at' | 'sort_order' | 'registered_by_pass_id'>
 
 export interface MatchFormState {
   maleId: string

@@ -1,7 +1,11 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.98.0'
 import { corsHeaders as sdkCorsHeaders } from 'npm:@supabase/supabase-js@2.98.0/cors'
+import webpush from 'npm:web-push@3.6.7'
 
 const baseUrl = Deno.env.get('SUPABASE_URL') ?? ''
+const vapidPublic = Deno.env.get('VAPID_PUBLIC_KEY') ?? ''
+const vapidPrivate = Deno.env.get('VAPID_PRIVATE_KEY') ?? ''
+const vapidSubject = Deno.env.get('VAPID_SUBJECT') ?? ''
 const anonKey = Deno.env.get('SUPABASE_ANON_KEY') ?? ''
 const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
 const appUrl = Deno.env.get('APP_URL') ?? 'https://dating-note.vercel.app'
@@ -69,6 +73,27 @@ const rateFingerprint = async (req: Request) => {
   return ip ? sha('guest-request-ip-v1:' + ip) : null
 }
 
+// Same admin web push as guest-share. Best effort and carries no names.
+type Subscription = { endpoint: string; keys: { p256dh: string; auth: string } }
+const notifyAdmins = async (db: ReturnType<typeof adminClient>, body: string, url: string) => {
+  if (!vapidPublic || !vapidPrivate || !vapidSubject) return
+  const { data: subscriptions, error } = await db.from('guest_push_subscriptions')
+    .select('endpoint,subscription').limit(100)
+  if (error || !subscriptions?.length) return
+  try { webpush.setVapidDetails(vapidSubject, vapidPublic, vapidPrivate) } catch { return }
+  await Promise.allSettled(subscriptions.map(async sub => {
+    try {
+      await webpush.sendNotification(sub.subscription as Subscription,
+        JSON.stringify({ title: '소개팅 주선 노트', body, url }), { TTL: 60 * 60 })
+    } catch (error) {
+      const status = (error as { statusCode?: number })?.statusCode
+      if (status === 404 || status === 410) {
+        await db.from('guest_push_subscriptions').delete().eq('endpoint', sub.endpoint)
+      }
+    }
+  }))
+}
+
 Deno.serve(async req => {
   const h = cors(req)
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: h })
@@ -122,6 +147,8 @@ Deno.serve(async req => {
         ip_fingerprint: ip,
       })
       if (error) return fail(h, 503, '신청을 저장하지 못했어요.')
+      // The request is already saved; a push failure must never fail it.
+      try { await notifyAdmins(db, '새 이용 신청이 도착했어요.', '/requests') } catch { /* ignored */ }
       return output(h, 200, { status: 'pending', accessToken: key, url: guestUrl(req, key) })
     }
 
@@ -161,8 +188,15 @@ Deno.serve(async req => {
           .order('created_at', { ascending: false }).limit(200),
       ])
       if (requests.error || referrers.error) return fail(h, 503, '접속 신청을 불러오지 못했어요.')
+      // Which existing person each approved visitor is linked to (pass.person_id).
+      const requestIds = (requests.data ?? []).map(r => r.id)
+      const { data: passes, error: passError } = requestIds.length
+        ? await db.from('guest_access_passes').select('request_id,person_id').in('request_id', requestIds)
+        : { data: [], error: null }
+      if (passError) return fail(h, 503, '접속 신청을 불러오지 못했어요.')
+      const linked = new Map((passes ?? []).map(p => [p.request_id, p.person_id]))
       return output(h, 200, {
-        requests: requests.data ?? [],
+        requests: (requests.data ?? []).map(r => ({ ...r, person_id: linked.get(r.id) ?? null })),
         referrers: await Promise.all((referrers.data ?? []).map(async r => ({
           ...r, url: guestUrl(req, await inviteSecret(r.id), 'invite'),
         }))),
@@ -215,6 +249,33 @@ Deno.serve(async req => {
         .update({ revoked_at: new Date().toISOString() }).eq('request_id', body.id)
       if (error) return fail(h, 503, '접근 권한을 중지하지 못했어요.')
       return output(h, 200, { done: true })
+    }
+    // Link an approved visitor to the existing person they are (or unlink with null).
+    // The visitor then browses as that person: own profile and past matches hidden,
+    // interest sent as that person, and interest received by that person shown to them.
+    if (body.action === 'admin-link-person') {
+      if (typeof body.id !== 'string') return fail(h, 400, '방문자를 확인해 주세요.')
+      const personId = body.personId === null ? null
+        : Number.isSafeInteger(body.personId) && Number(body.personId) > 0 ? Number(body.personId) : undefined
+      if (personId === undefined) return fail(h, 400, '연결할 인물을 확인해 주세요.')
+      const { data: pass, error: passError } = await db.from('guest_access_passes')
+        .select('id,person_id').eq('request_id', body.id).maybeSingle()
+      if (passError) return fail(h, 503, '방문자를 확인하지 못했어요.')
+      if (!pass) return fail(h, 409, '승인된 방문자만 연결할 수 있어요.')
+      // A visitor who registered their own profile stays tied to it.
+      if (pass.person_id) {
+        const { data: own } = await db.from('people').select('id')
+          .eq('id', pass.person_id).eq('registered_by_pass_id', pass.id).maybeSingle()
+        if (own) return fail(h, 409, '본인이 직접 올린 프로필과 연결돼 있어 바꿀 수 없어요.')
+      }
+      if (personId !== null) {
+        const { data: person } = await db.from('people').select('id').eq('id', personId).maybeSingle()
+        if (!person) return fail(h, 404, '인물을 찾을 수 없어요.')
+      }
+      const { error } = await db.from('guest_access_passes').update({ person_id: personId }).eq('id', pass.id)
+      if (error?.code === '23505') return fail(h, 409, '이미 다른 방문자와 연결된 인물이에요.')
+      if (error) return fail(h, 503, '연결하지 못했어요.')
+      return output(h, 200, { done: true, personId })
     }
     if (body.action === 'admin-personal-url') {
       if (typeof body.id !== 'string') return fail(h, 400, '방문자를 확인해 주세요.')

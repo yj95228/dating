@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { supabase } from '@/lib/supabase'
+import { guestFn, supabase } from '@/lib/supabase'
 import { S } from '@/styles'
 
 const base64Bytes = (base64: string) => {
@@ -9,7 +9,7 @@ const base64Bytes = (base64: string) => {
   return Uint8Array.from(binary, ch => ch.charCodeAt(0))
 }
 const invoke = async (body: Record<string, unknown>) => {
-  const { data, error } = await supabase.functions.invoke('guest-share', { body })
+  const { data, error } = await supabase.functions.invoke(guestFn('guest-share'), { body })
   if (error || data?.error) {
     const response = error?.context
     if (response instanceof Response) {

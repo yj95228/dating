@@ -15,6 +15,16 @@ body {
     -webkit-font-smoothing: antialiased;
 }
 
+/* Native dropdown lists open with the OS default (white) background on desktop,
+   which left the app's light text unreadable. Keep them dark like the rest of the app. */
+select {
+    color-scheme: dark;
+}
+select option {
+    background-color: #1e1838;
+    color: #f1f0ff;
+}
+
 .card {
     background: rgba(255, 255, 255, 0.04);
     border: 1px solid rgba(255, 255, 255, 0.07);

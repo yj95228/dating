@@ -29,7 +29,7 @@ function loadComponent(supabase) {
   }).outputText
   const module = { exports: {} }
   const mockedRequire = (name) => {
-    if (name === '@/lib/supabase') return { supabase }
+    if (name === '@/lib/supabase') return { supabase, guestFn: fn => fn }
     if (name === '@/styles') return { S: { card: {}, btnPrimary: {} } }
     return require(name)
   }

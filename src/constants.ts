@@ -1,4 +1,4 @@
-import type { MatchResult, Person } from '@/types'
+import type { MatchResult, Person, Registrant } from '@/types'
 
 export const RESULTS: MatchResult[] = ['진행중', '성공', '실패']
 
@@ -25,6 +25,17 @@ const FEMALE_GRADIENTS = [
   'linear-gradient(135deg,#f43f5e,#fb7185)',
   'linear-gradient(135deg,#a855f7,#d8b4fe)',
 ]
+
+// Who registered this person: null when the admin did.
+export const getRegistrantLabel = (person: Person, registrants: Record<string, Registrant>): string | null => {
+  const passId = person.registered_by_pass_id
+  if (!passId) return null
+  const registrant = registrants[passId]
+  if (!registrant) return '등록: 외부 참여자'
+  if (registrant.applicant_kind === 'candidate') return '등록: 본인'
+  const who = registrant.visitor_name?.trim()
+  return who ? `등록: ${who} (소개자)` : '등록: 소개자'
+}
 
 export const getAge = (year: string | null): string =>
   year ? `${new Date().getFullYear() - Number(year) + 1}살` : ''

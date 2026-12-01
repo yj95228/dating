@@ -26,9 +26,10 @@ interface PersonCardProps {
   onDelete: (id: number) => void
   onPhotoClick: (photos: string[], idx: number) => void
   onClick?: () => void
+  registrantLabel?: string | null
 }
 
-export default function PersonCard({ person: p, people, canManage, onEdit, onStatusChange, onDelete, onPhotoClick, onClick }: PersonCardProps) {
+export default function PersonCard({ person: p, people, canManage, onEdit, onStatusChange, onDelete, onPhotoClick, onClick, registrantLabel }: PersonCardProps) {
   const [showStatusMenu, setShowStatusMenu] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
 
@@ -134,6 +135,11 @@ export default function PersonCard({ person: p, people, canManage, onEdit, onSta
               {!p.is_direct && (
                 <span style={badgeStyle('#c4b5fd', 'rgba(167,139,250,0.2)', '#a78bfa')}>
                   🤝 건너건너
+                </span>
+              )}
+              {canManage && registrantLabel && (
+                <span style={badgeStyle('#fbcfe8', 'rgba(244,114,182,0.12)', 'rgba(244,114,182,0.5)')}>
+                  {registrantLabel}
                 </span>
               )}
             </div>

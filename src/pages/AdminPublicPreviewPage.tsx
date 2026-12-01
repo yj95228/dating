@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { supabase } from '@/lib/supabase'
+import { guestFn, supabase } from '@/lib/supabase'
 import { useData } from '@/hooks/useData'
 import { S } from '@/styles'
 
@@ -52,7 +52,7 @@ export default function AdminPublicPreviewPage() {
       setLoading(true)
       setError('')
       try {
-        const { data, error: invokeError } = await supabase.functions.invoke('guest-share', {
+        const { data, error: invokeError } = await supabase.functions.invoke(guestFn('guest-share'), {
           body: { action: 'admin-preview' },
         })
         if (cancelled) return

@@ -11,6 +11,22 @@ verify_jwt = false
 # Consent link security is enforced inside the function; no account login needed.
 verify_jwt = false
 
+[functions.guest-share-preview]
+# Same code as guest-share, deployed separately for Vercel Preview testing
+# (web uses it when VITE_GUEST_FUNCTION_SUFFIX=-preview). Shares the production DB.
+entrypoint = "./functions/guest-share/index.ts"
+verify_jwt = false
+
+[functions.guest-consent-preview]
+# Same code as guest-consent, for Vercel Preview testing. Shares the production DB.
+entrypoint = "./functions/guest-consent/index.ts"
+verify_jwt = false
+
+[functions.guest-portal-preview]
+# Same code as guest-portal, for Vercel Preview testing. Shares the production DB.
+entrypoint = "./functions/guest-portal/index.ts"
+verify_jwt = false
+
 [functions.guest-portal]
 # Visitors submit and check personal requests without Supabase Auth.
 verify_jwt = false
