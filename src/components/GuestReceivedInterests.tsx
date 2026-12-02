@@ -8,6 +8,7 @@ export type ReceivedInterest = {
   personId: number
   myPersonName?: string
   response: 'pending' | 'accepted' | 'declined'
+  connected?: boolean
   createdAt: string
   applicant: { kind: 'candidate' | 'introducer'; profile: GuestProfileLike | null }
 }
@@ -28,7 +29,7 @@ export default function GuestReceivedInterests({ deviceKey, interests, onBack, o
   const busy = useRef(false)
 
   const respond = async (item: ReceivedInterest, response: 'accepted' | 'declined') => {
-    if (busy.current) return
+    if (busy.current || item.connected) return
     busy.current = true
     const key = keyOf(item)
     setBusyKey(key)
@@ -48,7 +49,7 @@ export default function GuestReceivedInterests({ deviceKey, interests, onBack, o
         style={{ marginBottom: 12, fontSize: 13 }}>← 돌아가기</button>
       <h2 style={{ fontSize: 20, margin: '0 0 8px' }}>💌 받은 관심</h2>
       <p style={{ fontSize: 12, color: '#a9a3c9', lineHeight: 1.75, margin: '0 0 16px' }}>
-        누군가 내 프로필을 보고 관심을 보냈어요. 관심이 있는지 알려 주세요.
+        내 프로필에 온 관심과 소개 진행 상태를 확인해 주세요.
       </p>
       {interests.length === 0 && (
         <p style={{ color: '#a9a3c9', fontSize: 13, lineHeight: 1.8 }}>아직 받은 관심이 없어요.</p>
@@ -58,6 +59,7 @@ export default function GuestReceivedInterests({ deviceKey, interests, onBack, o
         const kindLabel = item.applicant.kind === 'introducer' ? '소개자' : '참여자'
         const target = item.myPersonName ? `${item.myPersonName}님에게 온 관심` : '내 프로필에 온 관심'
         const answered = item.response !== 'pending'
+        const connected = item.connected === true
         const message = messages[key]
         return (
           <section key={key} style={{ ...S.card, padding: 16, marginBottom: 12 }}>
@@ -78,6 +80,16 @@ export default function GuestReceivedInterests({ deviceKey, interests, onBack, o
                 공개 프로필이 없는 {kindLabel}가 보냈어요.
               </p>
             )}
+            {connected ? (
+              <>
+                <p role="status" style={{ fontSize: 13, fontWeight: 700, color: '#a7f3d0', margin: '0 0 8px' }}>
+                  소개 진행 중
+                </p>
+                <p style={{ fontSize: 12, color: '#a9a3c9', lineHeight: 1.75, margin: 0 }}>
+                  주선자가 소개를 진행하고 있어요. 변경을 원하시면 주선자에게 말씀해 주세요.
+                </p>
+              </>
+            ) : <>
             {answered && (
               <p role="status" style={{ fontSize: 13, fontWeight: 700, margin: '0 0 8px',
                 color: item.response === 'accepted' ? '#a7f3d0' : '#c9c4df' }}>
@@ -106,6 +118,7 @@ export default function GuestReceivedInterests({ deviceKey, interests, onBack, o
             <p style={{ fontSize: 11, color: '#a9a3c9', lineHeight: 1.75, margin: '10px 0 0' }}>
               수락하면 운영자가 연결해 드려요. 연락처는 그때 전달돼요. 거절해도 상대에게 따로 알리지 않아요.
             </p>
+            </>}
           </section>
         )
       })}
