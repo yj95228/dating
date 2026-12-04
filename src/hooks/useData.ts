@@ -25,6 +25,21 @@ interface DataContextValue {
 
 const DataContext = createContext<DataContextValue | null>(null)
 
+const RETRY_DELAYS = [1000, 2000, 4000]
+
+function isRetryableReadError(error: unknown, status?: number) {
+  if (status === 0 || status === 408 || status === 429 || (status !== undefined && status >= 500 && status <= 599)) return true
+  if (error instanceof TypeError) return /fetch|network|load failed/i.test(error.message)
+  if (!error || typeof error !== 'object' || !('code' in error)) return false
+  return ['57014', 'PGRST000', 'PGRST001', 'PGRST002', 'PGRST003'].includes(String(error.code))
+}
+
+function logReadError(error: unknown, status: number | undefined, attempt: number) {
+  const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+  // Log diagnostic metadata only, never profile data, tokens or raw error details.
+  console.warn('Failed to load app data', { status, code, attempt, type: error instanceof Error ? error.name : undefined })
+}
+
 export function DataProvider({ children, role, viewerGender }: { children: ReactNode; role: UserRole; viewerGender: Gender | null }) {
   const value = useDataInternal(role, viewerGender)
   return createElement(DataContext.Provider, { value }, children)
@@ -49,28 +64,40 @@ function useDataInternal(role: UserRole, viewerGender: Gender | null): DataConte
     setLoading(true)
     setError(null)
     try {
-      const peopleQuery = canManage
-        ? supabase.from('people').select('*').order('created_at', { ascending: true })
-        : supabase.from('people_public').select('*').order('created_at', { ascending: true })
+      for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt++) {
+        let status: number | undefined
+        try {
+          const peopleQuery = canManage
+            ? supabase.from('people').select('*').order('created_at', { ascending: true })
+            : supabase.from('people_public').select('*').order('created_at', { ascending: true })
 
-      const [{ data: p, error: pe }, matchResult] = await Promise.all([
-        peopleQuery,
-        canManage
-          ? supabase.from('matches').select('*').order('created_at', { ascending: false })
-          : Promise.resolve({ data: [] as Match[], error: null }),
-      ])
-      const { data: m, error: me } = matchResult
-      if (pe) throw pe
-      if (me) throw me
-      setPeople((p ?? []).map((person) => ({
-        ...person,
-        name: canManage && 'name' in person ? person.name : null,
-        photos: canManage && 'photos' in person && Array.isArray(person.photos) ? person.photos : [],
-      })) as Person[])
-      setMatches(m ?? [])
-      setInitialized(true)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '데이터를 불러오지 못했어요')
+          const [peopleResult, matchResult] = await Promise.all([
+            peopleQuery,
+            canManage
+              ? supabase.from('matches').select('*').order('created_at', { ascending: false })
+              : Promise.resolve({ data: [] as Match[], error: null, status: 200 }),
+          ])
+          const { data: p, error: pe } = peopleResult
+          const { data: m, error: me } = matchResult
+          if (pe) { status = peopleResult.status; throw pe }
+          if (me) { status = matchResult.status; throw me }
+          setPeople((p ?? []).map((person) => ({
+            ...person,
+            name: canManage && 'name' in person ? person.name : null,
+            photos: canManage && 'photos' in person && Array.isArray(person.photos) ? person.photos : [],
+          })) as Person[])
+          setMatches(m ?? [])
+          setInitialized(true)
+          return
+        } catch (e) {
+          logReadError(e, status, attempt + 1)
+          if (attempt === RETRY_DELAYS.length || !isRetryableReadError(e, status)) {
+            setError('데이터를 불러오지 못했어요')
+            return
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt]))
+        }
+      }
     } finally {
       setLoading(false)
     }
