@@ -82,7 +82,10 @@ export default function GuestBrowsePage() {
   const [profileBusy, setProfileBusy] = useState(false)
   const [interests, setInterests] = useState<ReceivedInterest[] | null>(null)
   const [error, setError] = useState('')
-  const [inviteToken] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get('invite') ?? '')
+  const [inviteToken, setInviteToken] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get('invite') ?? '')
+  const [forwardInvite, setForwardInvite] = useState('')
+  const [shareUrl, setShareUrl] = useState('')
+  const [shareBusy, setShareBusy] = useState(false)
   const [accessToken, setAccessToken] = useState(() => {
     const fromLink = new URLSearchParams(window.location.hash.slice(1)).get('key') ?? ''
     if (/^[0-9a-f]{64}$/.test(fromLink)) {
@@ -158,6 +161,7 @@ export default function GuestBrowsePage() {
             setBrowserState('checking')
             return
           }
+          setForwardInvite(typeof status.inviteToken === 'string' && /^[0-9a-f]{64}$/.test(status.inviteToken) ? status.inviteToken : '')
           setAccessState('approved')
           const { data: check, error: checkError } = await supabase.functions.invoke(guestFn('guest-share'), {
             body: { action: 'device-check', linkKey: accessToken, deviceKey },
@@ -301,7 +305,12 @@ export default function GuestBrowsePage() {
       localStorage.removeItem(ACCESS_STORAGE)
       localStorage.removeItem(DEVICE_STORAGE)
     } catch { /* Browser storage is optional. */ }
-    window.history.replaceState(null, '', '/i-need-money')
+    const referral = forwardInvite || inviteToken
+    setInviteToken(referral)
+    setForwardInvite('')
+    setShareUrl('')
+    setLinkCopied(false)
+    window.history.replaceState(null, '', '/i-need-money' + (referral ? '#invite=' + encodeURIComponent(referral) : ''))
     setPairCode('')
     setPairingKey('')
     setDeviceKey('')
@@ -380,15 +389,37 @@ export default function GuestBrowsePage() {
   }
 
   const copyProfileLink = async () => {
+    if (shareBusy) return
+    setShareBusy(true)
+    setError('')
+    setShareUrl('')
+    setLinkCopied(false)
     try {
-      const link = accessState === 'pending' ? personalUrl : window.location.origin + '/i-need-money'
+      let link = personalUrl
+      if (accessState !== 'pending') {
+        const { data, error: shareError } = await supabase.functions.invoke(guestFn('guest-portal'), {
+          body: { action: 'share-link', deviceKey },
+        })
+        if (shareError || typeof data?.url !== 'string') throw Error(await failureText(shareError,
+          errorMessage(data, '친구 공유 링크를 가져오지 못했어요.')))
+        // The sharing button must never copy the private credential.
+        const url = new URL(data.url)
+        if (url.origin !== window.location.origin || url.pathname !== '/i-need-money' || !/^#invite=[0-9a-f]{64}$/.test(url.hash))
+          throw Error('공유 링크를 확인하지 못했어요.')
+        link = url.href
+      }
       if (!link) throw Error('복사할 링크가 없어요.')
-      await navigator.clipboard.writeText(link)
-      setLinkCopied(true)
-      setError('')
-    } catch {
-      setError('링크를 복사하지 못했어요. 브라우저에서 복사를 허용해 주세요.')
-    }
+      try {
+        await navigator.clipboard.writeText(link)
+        setLinkCopied(true)
+      } catch {
+        if (accessState !== 'pending') setShareUrl(link)
+        setError(accessState === 'pending' ? '링크를 복사하지 못했어요. 브라우저에서 복사를 허용해 주세요.'
+          : '자동 복사하지 못했어요. 표시된 주소를 길게 눌러 복사해 주세요.')
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '링크를 가져오지 못했어요.')
+    } finally { setShareBusy(false) }
   }
 
   const submit = async () => {
@@ -606,15 +637,17 @@ export default function GuestBrowsePage() {
       ) : (
         <>
           <section style={{ margin: '22px 0 26px' }}>
-            <button type="button" onClick={() => void copyProfileLink()}
+            <button type="button" disabled={shareBusy} onClick={() => void copyProfileLink()}
               style={{ ...S.btnPrimary, display: 'block', width: '100%',
                 padding: '14px 16px', fontSize: 14 }}>
-              {linkCopied ? '✓ 친구 공유 링크 복사 완료' : '🔗 친구에게 소개팅 링크 공유'}
+              {shareBusy ? '공유 링크 준비 중...' : linkCopied ? '✓ 친구 공유 링크 복사 완료' : '🔗 친구에게 소개팅 링크 공유'}
             </button>
             <p style={{ fontSize: 12, color: '#a9a3c9', lineHeight: 1.85,
               margin: '10px 2px 0' }}>
-              친구에게는 개인 인증 정보가 없는 일반 소개팅 링크가 전달돼요.
+              개인 인증 정보는 전달되지 않아요. 단톡방에 공유해도 각자 이용 신청하고, 소개해 준 사람은 자동 기록돼요.
             </p>
+            {shareUrl && <input aria-label="친구 공유 링크" readOnly value={shareUrl}
+              style={{ ...S.input, width: '100%', boxSizing: 'border-box', fontSize: 12 }} />}
           </section>
           {registration?.kind && (registration.kind === 'other'
             || registration.canRegister || registration.hasSelfProfile) && (

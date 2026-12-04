@@ -204,3 +204,9 @@ npm run docs:check
 **순서:** 마이그레이션 검증·배포 → 모든 Edge Functions 배포. 공개 함수 `guest-share`, `guest-portal`, `guest-consent`는 `supabase/config.toml`에 `verify_jwt=false`를 유지하고 함수 내부에서 자체 자격 검증을 합니다.
 
 운영 배포가 성공했더라도 Vercel의 캐시된 구형 PWA가 새 인증 방식으로 자동 전환되지 않을 수 있습니다. 기존 이용자는 앱을 완전히 종료했다가 다시 접속하고, 오래된 개인 링크 접근 화면이 계속 나오면 새 버전에서 재접속해야 합니다.
+
+
+### 중간 주선자 이용자 관리 검증
+- `20261204062541_guest_referrer_ownership` 추가 스키마가 필요합니다. 기존 요청·패스·초대 URL은 유지합니다.
+- `feat/introducer-access-management` Preview는 guest-portal-preview만 사용합니다. 운영 함수는 별도 배포 전까지 유지합니다. Preview와 운영은 동일 DB를 사용하므로 테스트 이름을 사용하고 실제 이용자에게 Preview URL을 보내지 마세요.
+- 예전 공유 링크는 이름 일치로 자동 귀속하지 않습니다. 이용자 관리에서 실제 동일인을 확인해 연결합니다. 새 링크의 최초 브라우저 등록 이전에는 링크 소지자가 이용 권한을 먼저 등록할 수 있으므로 본인에게만 전달하세요.

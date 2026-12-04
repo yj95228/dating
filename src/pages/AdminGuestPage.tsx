@@ -31,9 +31,9 @@ type AccessRequest = {
   id: string; visitor_name: string; applicant_kind: 'candidate' | 'introducer'
   referrer_id: string | null; referrer_note: string | null
   status: 'pending' | 'approved' | 'rejected'; created_at: string
-  person_id?: number | null
+  person_id?: number | null; pass_id?: string | null; active?: boolean
 }
-type Referrer = { id: string; name: string; url: string; revoked_at: string | null }
+type Referrer = { id: string; name: string; url: string; revoked_at: string | null; owner_pass_id?: string | null }
 const portalInvoke = async (body: Record<string, unknown>) => {
   const { data, error } = await supabase.functions.invoke(guestFn('guest-portal'), { body })
   if (error || data?.error) {
@@ -77,6 +77,7 @@ export default function AdminGuestPage() {
   const [accessRequests, setAccessRequests] = useState<AccessRequest[]>([])
   const [referrers, setReferrers] = useState<Referrer[]>([])
   const [referrerDraft, setReferrerDraft] = useState('')
+  const [issuedUrl, setIssuedUrl] = useState('')
   const [accessReloadKey, setAccessReloadKey] = useState(0)
   const [tab, setTab] = useState<RequestTab>('pending')
   const [page, setPage] = useState(0)
@@ -168,14 +169,16 @@ export default function AdminGuestPage() {
   }
   const refreshAccess = () => setAccessReloadKey(value => value + 1)
   const addReferrer = () => run(async () => {
-    if (!referrerDraft.trim()) throw Error('소개자 이름을 입력해 주세요.')
-    const data = await portalInvoke({ action: 'admin-add-referrer', name: referrerDraft.trim() })
+    if (!referrerDraft.trim()) throw Error('중간 주선자 이름을 입력해 주세요.')
+    const data = await portalInvoke({ action: 'admin-add-introducer', name: referrerDraft.trim() })
+    if (typeof data.url !== 'string') throw Error('개인 링크를 발급하지 못했어요.')
     setReferrerDraft('')
+    setIssuedUrl(data.url)
     refreshAccess()
-    if (typeof data.url === 'string') {
+    try {
       await navigator.clipboard.writeText(data.url)
-      setNotice('소개자 링크를 만들고 복사했어요.')
-    }
+      setNotice('중간 주선자 개인 링크를 발급하고 복사했어요.')
+    } catch { setNotice('개인 링크를 발급했어요. 아래에서 복사해 주세요.') }
   })
   const reviewAccess = (id: string, status: 'approved' | 'rejected') => run(async () => {
     const data = await portalInvoke({ action: 'admin-review', id, status })
@@ -206,14 +209,36 @@ export default function AdminGuestPage() {
     })
   }
   const revokeAccess = (id: string) => run(async () => {
+    if (!window.confirm('이 이용자의 개인 링크와 공유 링크 이용을 중지할까요?')) return
     await portalInvoke({ action: 'admin-revoke', id })
     setNotice('해당 개인 링크를 중지했어요.')
     refreshAccess()
   })
   const revokeReferrer = (id: string) => run(async () => {
+    if (!window.confirm('이 공유 링크를 중지할까요? 이미 승인된 방문자의 개인 권한은 유지돼요.')) return
     await portalInvoke({ action: 'admin-revoke-referrer', id })
     setNotice('소개 링크를 중지했어요.')
     refreshAccess()
+  })
+  const ownedShare = (item: AccessRequest) =>
+    referrers.find(ref => ref.owner_pass_id && ref.owner_pass_id === item.pass_id)
+  const possibleLegacyShare = (item: AccessRequest) =>
+    item.applicant_kind === 'introducer' && item.status === 'approved' && item.active !== false && !ownedShare(item)
+      ? referrers.find(ref => !ref.owner_pass_id && ref.id === item.referrer_id) : undefined
+  // Keep every unmatched share in the same user list. Never merge by name.
+  const standaloneShares = referrers.filter(ref =>
+    (!ref.owner_pass_id || !accessRequests.some(item => item.pass_id === ref.owner_pass_id))
+    && !accessRequests.some(item => possibleLegacyShare(item)?.id === ref.id))
+  const managedVisitors = accessRequests.filter(item => item.status !== 'pending')
+  const attachLegacy = (ref: Referrer, item: AccessRequest) => run(async () => {
+    if (!window.confirm(`"${ref.name}" 공유 링크를 "${item.visitor_name}"님의 공유 링크로 연결할까요? 같은 사람인지 확인해 주세요. 기존 링크는 그대로 유지돼요.`)) return
+    await portalInvoke({ action: 'admin-attach-share', id: ref.id, requestId: item.id })
+    setNotice('기존 공유 링크를 이용자에게 연결했어요.')
+    refreshAccess()
+  })
+  const copyShareUrl = (ref: Referrer) => run(async () => {
+    await navigator.clipboard.writeText(ref.url)
+    setNotice('친구 공유 링크를 복사했어요.')
   })
   const updateRequest = (id: string, changes: Partial<Interest>) => run(async () => {
     const { error: updateError } = await supabase.from('guest_interest_requests')
@@ -327,26 +352,47 @@ export default function AdminGuestPage() {
             </div>
           </div>
         ))}
-        <details style={{ marginTop: 14 }}>
-          <summary style={{ cursor: 'pointer', fontSize: 13, color: '#c4b5fd' }}>
-            처리된 방문자 {accessRequests.filter(item => item.status !== 'pending').length}명 보기
-          </summary>
-          {accessRequests.filter(item => item.status !== 'pending').map(item => (
+      </section>
+      <section style={{ ...S.card, padding: 16, marginBottom: 16 }}>
+        <h2 style={{ fontSize: 17, margin: '0 0 10px' }}>👥 이용자 관리</h2>
+        <form style={{ display: 'flex', gap: 8, marginBottom: 12 }} onSubmit={event => { event.preventDefault(); void addReferrer() }}>
+          <input aria-label="중간 주선자 이름" value={referrerDraft} maxLength={40}
+            onChange={event => setReferrerDraft(event.target.value)} placeholder="중간 주선자 이름"
+            style={{ ...S.input, minWidth: 0, flex: 1 }} />
+          <button type="submit" disabled={busy || !referrerDraft.trim()} style={S.btnPrimary}>+ 추가</button>
+        </form>
+        <p style={{ fontSize: 12, color: '#a9a3c9' }}>직접 추가한 중간 주선자는 별도 승인 없이 이용해요. 개인 링크는 본인에게만 보내 주세요.</p>
+        {issuedUrl && <div style={{ marginBottom: 12 }}>
+          <input aria-label="방금 발급한 개인 링크" readOnly value={issuedUrl} style={{ ...S.input, width: '100%', boxSizing: 'border-box', fontSize: 12 }} />
+          <button type="button" className="btn-outline" onClick={() => void run(async () => {
+            await navigator.clipboard.writeText(issuedUrl); setNotice('개인 링크를 복사했어요.')
+          })}>개인 링크 복사</button>
+          <button type="button" className="btn-outline" onClick={() => setIssuedUrl('')}>닫기</button>
+        </div>}
+        {managedVisitors.length === 0 && standaloneShares.length === 0 &&
+          <p style={{ fontSize: 13, color: '#a9a3c9' }}>등록된 이용자가 없어요.</p>}
+        {managedVisitors.map(item => (
             <div key={item.id} style={{ borderTop: '1px solid rgba(255,255,255,0.1)',
               padding: '10px 0' }}>
               <strong>{item.visitor_name}</strong>
               <span style={{ fontSize: 12, color: '#a9a3c9', marginLeft: 8 }}>
-                {item.status === 'approved' ? '승인' : '거절'}
-                {' · '}{referrers.find(ref => ref.id === item.referrer_id)?.name || item.referrer_note}
+                {item.applicant_kind === 'introducer' ? '중간 주선자' : '소개받을 사람'} · {item.status === 'rejected' ? '거절' : item.active === false ? '이용 중지' : '이용 중'}
+                {item.applicant_kind === 'candidate' && (' · 소개: ' + (referrers.find(ref => ref.id === item.referrer_id)?.name || item.referrer_note || '미기재'))}
               </span>
-              {item.status === 'approved' && (() => {
+              {item.status === 'approved' && item.active !== false && (() => {
                 const linkedPerson = people.find(p => p.id === item.person_id)
                 // Linked to a profile this visitor uploaded themself: fixed, not editable here.
                 const ownPass = linkedPerson?.registered_by_pass_id
                 const selfRegistered = Boolean(ownPass && registrants[ownPass]?.request_id === item.id)
                 return (
                   <>
-                    {selfRegistered ? (
+                    {item.applicant_kind === 'introducer' ? (
+                      <p style={{ fontSize: 12, color: '#a9a3c9', margin: '8px 0 0' }}>
+                        등록한 인물 {people.filter(p => p.registered_by_pass_id && registrants[p.registered_by_pass_id]?.request_id === item.id).length}명
+                        {item.person_id ? ' · 기존 인물 연결이 남아 있어요.' : ''}
+                        {item.person_id && <button type="button" className="btn-outline" disabled={busy} onClick={() => linkVisitor(item, null)}>연결 해제</button>}
+                      </p>
+                    ) : selfRegistered ? (
                       <p style={{ fontSize: 12, color: '#6ee7b7', margin: '8px 0 0' }}>
                         연결된 인물: {getPersonDisplayName(linkedPerson!, people)} (본인이 올린 프로필)
                       </p>
@@ -378,12 +424,45 @@ export default function AdminGuestPage() {
                       <button type="button" disabled={busy} className="btn-outline"
                         onClick={() => void revokeAccess(item.id)}>접근 중지</button>
                     </div>
+                    {(() => {
+                      const share = ownedShare(item)
+                      const legacy = possibleLegacyShare(item)
+                      return share ? <details style={{ marginTop: 8 }}>
+                        <summary style={{ fontSize: 12, cursor: 'pointer', color: '#c4b5fd' }}>공유 링크 관리 {share.revoked_at ? '· 중지됨' : ''}</summary>
+                        {!share.revoked_at && <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                          <button type="button" className="btn-outline" onClick={() => void copyShareUrl(share)}>공유 링크 복사</button>
+                          <button type="button" className="btn-outline" disabled={busy} onClick={() => void revokeReferrer(share.id)}>공유 중지</button>
+                        </div>}
+                      </details> : legacy ? <details style={{ marginTop: 8 }}>
+                        <summary style={{ fontSize: 12, cursor: 'pointer', color: '#c4b5fd' }}>기존 공유 링크 연결</summary>
+                        <p style={{ fontSize: 12, color: '#a9a3c9' }}>이용 신청에 사용한 링크: {legacy.name}. 이 이용자의 링크가 맞다면 연결해 주세요.</p>
+                        <div style={{ display: 'flex', gap: 8 }}>
+                          <button type="button" className="btn-outline" disabled={busy} onClick={() => void attachLegacy(legacy, item)}>기존 링크 연결</button>
+                          {!legacy.revoked_at && <button type="button" className="btn-outline" onClick={() => void copyShareUrl(legacy)}>공유 링크 복사</button>}
+                          {!legacy.revoked_at && <button type="button" className="btn-outline" disabled={busy} onClick={() => void revokeReferrer(legacy.id)}>공유 중지</button>}
+                        </div>
+                      </details> : null
+                    })()}
                   </>
                 )
               })()}
             </div>
           ))}
-        </details>
+        {standaloneShares.map(ref => (
+          <div key={'share-' + ref.id} style={{ borderTop: '1px solid rgba(255,255,255,0.1)', padding: '10px 0' }}>
+            <strong>{ref.name}</strong>
+            <span style={{ fontSize: 12, color: '#a9a3c9', marginLeft: 8 }}>
+              {ref.owner_pass_id ? '공유 링크 이용자' : '기존 초대 링크'} · {ref.revoked_at ? '공유 중지' : ref.owner_pass_id ? '공유 링크 발급됨' : '미연결'}
+            </span>
+            {!ref.revoked_at && <details style={{ marginTop: 8 }}>
+              <summary style={{ fontSize: 12, cursor: 'pointer', color: '#c4b5fd' }}>공유 링크 관리</summary>
+              <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                <button type="button" className="btn-outline" onClick={() => void copyShareUrl(ref)}>공유 링크 복사</button>
+                <button type="button" className="btn-outline" disabled={busy} onClick={() => void revokeReferrer(ref.id)}>공유 중지</button>
+              </div>
+            </details>}
+          </div>
+        ))}
       </section>
       <h2 style={{ fontSize: 20, marginTop: 0 }}>💌 관심 신청 관리</h2>
       {error && <p role="alert" style={{ color: '#f87171', fontSize: 13 }}>{error}</p>}
@@ -590,38 +669,6 @@ export default function AdminGuestPage() {
             링크 복사
           </button>
         </div>
-      </details>
-      <details style={{ ...S.card, padding: 16, marginBottom: 16 }}>
-        <summary style={{ cursor: 'pointer', fontSize: 15, fontWeight: 700,
-          color: '#ddd6fe' }}>🔗 초대 링크 관리</summary>
-        <p style={{ color: '#a9a3c9', fontSize: 12, lineHeight: 1.7 }}>
-          한 소개자가 여러 사람에게 같은 링크를 보낼 수 있어요. 링크에 만료일이나 횟수 제한은 없고,
-          링크로 들어온 방문자는 개별 승인해요.
-        </p>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <input aria-label="소개자 이름" value={referrerDraft} maxLength={60}
-            onChange={event => setReferrerDraft(event.target.value)}
-            placeholder="소개자 이름" style={{ ...S.input, minWidth: 0, flex: 1 }} />
-          <button type="button" disabled={busy || !referrerDraft.trim()}
-            style={S.btnPrimary} onClick={() => void addReferrer()}>추가</button>
-        </div>
-        {referrers.map(ref => (
-          <div key={ref.id} style={{ borderTop: '1px solid rgba(255,255,255,0.1)',
-            marginTop: 12, paddingTop: 12 }}>
-            <strong style={{ fontSize: 13 }}>{ref.name}</strong>
-            <span style={{ fontSize: 11, color: '#a9a3c9', marginLeft: 8 }}>
-              {ref.revoked_at ? '중지됨' : '사용 중'}
-            </span>
-            {!ref.revoked_at && (
-              <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-                <button type="button" className="btn-outline"
-                  onClick={() => void navigator.clipboard.writeText(ref.url)}>초대 링크 복사</button>
-                <button type="button" className="btn-outline" disabled={busy}
-                  onClick={() => void revokeReferrer(ref.id)}>중지</button>
-              </div>
-            )}
-          </div>
-        ))}
       </details>
     </div>
   )
