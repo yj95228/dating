@@ -18,13 +18,15 @@ const deferred = () => {
 
 // Render the real App, data provider, Layout, PeoplePage and PersonForm together.
 // Only external services, the browser location/storage and host DOM are replaced.
-async function mountApp({ storage = new Map(), accountId = 'admin-a', initialRole = 'admin', legacyStorage = new Map(), initialPath = '/people', signedIn = true } = {}) {
+async function mountApp({ storage = new Map(), accountId = 'admin-a', initialRole = 'admin', legacyStorage = new Map(), initialPath = '/people', signedIn = true, initialDataErrors = [] } = {}) {
   const account = { id: accountId, email: 'test@example.test', user_metadata: {} }
   const listeners = new Set()
   const cache = new Map()
   const modalNodes = []
   const pendingQueries = []
   const timers = new Map()
+  let dataReads = 0
+  const dataErrors = [...initialDataErrors]
   let role = initialRole, roleError = false, holdData = false, saveError = false, timerId = 0, data
   const supabase = {
     auth: {
@@ -39,6 +41,9 @@ async function mountApp({ storage = new Map(), accountId = 'admin-a', initialRol
     from: (table) => ({
       select: () => ({
         order: () => {
+          dataReads++
+          const failure = dataErrors.shift()
+          if (failure) return Promise.resolve({ data: null, error: { code: failure.code, message: 'test failure' }, status: failure.status })
           if (holdData) {
             const query = deferred()
             pendingQueries.push(query)
@@ -134,9 +139,20 @@ async function mountApp({ storage = new Map(), accountId = 'admin-a', initialRol
       },
     })
   })
+  // The first act can mount DataProvider only after its callback finishes.
+  // Drain the newly scheduled read-retry timers in subsequent act cycles.
+  const settleData = async () => {
+    for (let i = 0; i < 5 && data?.loading; i++) await flush()
+  }
+  await settleData()
   const findName = () => renderer.root.findByProps({ placeholder: '이름 입력 (선택)' })
   return {
     flush, storage,
+    get dataReads() { return dataReads },
+    async retryData() {
+      await flush(() => renderer.root.findAllByType('button').find(node => node.props.children === '다시 시도').props.onClick())
+      await settleData()
+    },
     setRoleError(value) { roleError = value },
     setRole(value) { role = value },
     setSaveError(value) { saveError = value },
@@ -350,5 +366,34 @@ test('real add form stays mounted while data refresh is pending, fails and recov
       assert.equal(app.form, form)
       assert.equal(app.name, '작성 중인 테스트 이름')
     }
+  } finally { await app.cleanup() }
+})
+
+
+test('transient initial read failures recover automatically', async () => {
+  const app = await mountApp({ initialRole: 'viewer', initialDataErrors: [{status: 0}, {status: 503}, {status: 429}] })
+  try {
+    assert.equal(app.dataReads, 4)
+    assert.match(app.text, /등록된 인물이 없어요/)
+  } finally { await app.cleanup() }
+})
+
+test('initial retry exhaustion offers manual recovery without misleading env advice', async () => {
+  const app = await mountApp({ initialRole: 'viewer', initialDataErrors: Array.from({ length: 4 }, () => ({status: 503})) })
+  try {
+    assert.equal(app.dataReads, 4)
+    assert.match(app.text, /데이터를 불러오지 못했어요/)
+    assert.doesNotMatch(app.text, /\.env/)
+    await app.retryData()
+    assert.equal(app.dataReads, 5)
+    assert.match(app.text, /등록된 인물이 없어요/)
+  } finally { await app.cleanup() }
+})
+
+test('permission errors do not retry automatically', async () => {
+  const app = await mountApp({ initialRole: 'viewer', initialDataErrors: [{status: 403, code: '42501'}] })
+  try {
+    assert.equal(app.dataReads, 1)
+    assert.match(app.text, /다시 시도/)
   } finally { await app.cleanup() }
 })
