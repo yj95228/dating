@@ -21,11 +21,9 @@ interface Choice {
   responded_at: string | null
   responded_by: 'person' | 'admin' | null
 }
-const responderLabel = { person: '본인', admin: '운영자' } as const
 const choiceStatus = (choice: Choice) => {
   if (choice.response === 'pending') return '응답 대기'
-  const by = choice.responded_by ? ` · ${responderLabel[choice.responded_by]}` : ''
-  return (choice.response === 'accepted' ? '수락' : '거절') + by
+  return choice.response === 'accepted' ? '수락' : '거절'
 }
 type AccessRequest = {
   id: string; visitor_name: string; applicant_kind: 'candidate' | 'introducer'
@@ -479,11 +477,8 @@ export default function AdminGuestPage() {
                               onClick={() => void respondFor(req.id, choice.person_id, value)}
                               style={{ padding: '5px 14px', borderRadius: 8, fontSize: 12,
                                 fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer',
-                                ...(value === 'accepted'
-                                  ? { color: '#d1fae5', background: 'rgba(16,185,129,0.22)',
-                                      border: '1px solid rgba(110,231,183,0.45)' }
-                                  : { color: '#e5e1f5', background: 'rgba(255,255,255,0.05)',
-                                      border: '1px solid rgba(255,255,255,0.14)' }) }}>
+                                color: '#e5e1f5', background: 'rgba(255,255,255,0.05)',
+                                border: '1px solid rgba(255,255,255,0.14)' }}>
                               {value === 'accepted' ? '수락' : '거절'}
                             </button>
                           ))}

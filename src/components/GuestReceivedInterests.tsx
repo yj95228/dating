@@ -81,20 +81,18 @@ export default function GuestReceivedInterests({ deviceKey, interests, onBack, o
             {answered && (
               <p role="status" style={{ fontSize: 13, fontWeight: 700, margin: '0 0 8px',
                 color: item.response === 'accepted' ? '#a7f3d0' : '#c9c4df' }}>
-                {item.response === 'accepted' ? '✓ 수락했어요' : '거절했어요'}
+                {item.response === 'accepted' ? '✓ 수락' : '거절'}
               </p>
             )}
             <div style={{ display: 'flex', gap: 8 }}>
               {(['accepted', 'declined'] as const).map(value => {
                 const current = item.response === value
-                const primary = value === 'accepted' && !answered
                 return (
                   <button key={value} type="button" disabled={busyKey !== '' || current}
                     aria-pressed={current}
-                    className={primary ? undefined : 'btn-outline'}
+                    className="btn-outline"
                     onClick={() => void respond(item, value)}
-                    style={primary ? { ...S.btnPrimary, flex: 1 }
-                      : { flex: 1, padding: '10px 8px', fontSize: 13 }}>
+                    style={{ flex: 1, padding: '10px 8px', fontSize: 13 }}>
                     {value === 'accepted' ? '수락' : '거절'}
                     {answered && !current ? ' (바꾸기)' : ''}
                   </button>
