@@ -94,6 +94,40 @@ const notifyAdmins = async (db: ReturnType<typeof adminClient>, body: string, ur
   }))
 }
 
+// Only active, approved access passes may own usable referral links.
+const activePass = async (db: ReturnType<typeof adminClient>, passId: string) => {
+  const { data: pass, error } = await db.from('guest_access_passes')
+    .select('id,request_id,person_id,consent_nonce,access_token_hash,revoked_at').eq('id', passId).maybeSingle()
+  if (error) throw error
+  if (!pass || pass.revoked_at) return null
+  if (pass.request_id) {
+    const { data: r, error: e } = await db.from('guest_access_requests')
+      .select('status,visitor_name').eq('id', pass.request_id).eq('access_token_hash', pass.access_token_hash).maybeSingle()
+    if (e) throw e
+    return r?.status === 'approved' ? { pass, name: String(r.visitor_name) } : null
+  }
+  if (!pass.person_id) return null
+  const { data: consent, error: ce } = await db.from('guest_profile_consents')
+    .select('secret_nonce,management_agreed,management_consent_version,deletion_requested_at')
+    .eq('person_id', pass.person_id).maybeSingle()
+  if (ce) throw ce
+  if (!consent || consent.secret_nonce !== pass.consent_nonce || !consent.management_agreed
+      || consent.management_consent_version !== 'guest-management-v1' || consent.deletion_requested_at) return null
+  const { data: person, error: pe } = await db.from('people').select('name').eq('id', pass.person_id).maybeSingle()
+  if (pe) throw pe
+  return person ? { pass, name: String(person.name || '기존 등록 후보') } : null
+}
+const ownedInvite = async (db: ReturnType<typeof adminClient>, passId: string) => {
+  const { data, error } = await db.from('guest_referrers')
+    .select('id,revoked_at').eq('owner_pass_id', passId).maybeSingle()
+  if (error) throw error
+  return data
+}
+const publicInviteToken = async (db: ReturnType<typeof adminClient>, passId: string) => {
+  const row = await ownedInvite(db, passId)
+  return row && !row.revoked_at ? await inviteSecret(row.id) : null
+}
+
 Deno.serve(async req => {
   const h = cors(req)
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: h })
@@ -120,9 +154,10 @@ Deno.serve(async req => {
       if (invite) {
         if (!validToken(invite)) return fail(h, 400, '소개 링크를 확인해 주세요.')
         const { data, error } = await db.from('guest_referrers')
-          .select('id').eq('invite_token_hash', await sha(invite as string)).is('revoked_at', null)
+          .select('id,owner_pass_id').eq('invite_token_hash', await sha(invite as string)).is('revoked_at', null)
           .maybeSingle()
         if (error || !data) return fail(h, 404, '사용할 수 없는 소개 링크예요.')
+        if (data.owner_pass_id && !await activePass(db, data.owner_pass_id)) return fail(h, 404, '사용할 수 없는 소개 링크예요.')
         referrerId = data.id
       }
       const note = typeof body.referrerName === 'string' ? body.referrerName.trim() : ''
@@ -162,10 +197,11 @@ Deno.serve(async req => {
         if (request.status !== 'approved') return output(h, 200, { status: request.status })
         const { data: pass } = await db.from('guest_access_passes')
           .select('id,revoked_at').eq('request_id', request.id).eq('access_token_hash', tokenHash).maybeSingle()
-        return output(h, 200, { status: pass && !pass.revoked_at ? 'approved' : 'rejected' })
+        if (!pass || pass.revoked_at) return output(h, 200, { status: 'rejected' })
+        return output(h, 200, { status: 'approved', inviteToken: await publicInviteToken(db, pass.id) })
       }
       const { data: pass } = await db.from('guest_access_passes')
-        .select('person_id,consent_nonce,revoked_at').eq('access_token_hash', tokenHash).maybeSingle()
+        .select('id,person_id,consent_nonce,revoked_at').eq('access_token_hash', tokenHash).maybeSingle()
       if (!pass || pass.revoked_at || !pass.person_id) return fail(h, 401, '개인 링크를 확인해 주세요.')
       const { data: consent } = await db.from('guest_profile_consents')
         .select('secret_nonce,management_agreed,management_consent_version,deletion_requested_at')
@@ -173,7 +209,29 @@ Deno.serve(async req => {
       const valid = consent && consent.secret_nonce === pass.consent_nonce
         && consent.management_agreed && consent.management_consent_version === 'guest-management-v1'
         && !consent.deletion_requested_at
-      return output(h, 200, { status: valid ? 'approved' : 'rejected' })
+      return output(h, 200, { status: valid ? 'approved' : 'rejected',
+        inviteToken: valid ? await publicInviteToken(db, pass.id) : null })
+    }
+
+    if (body.action === 'share-link') {
+      if (!validToken(body.deviceKey)) return fail(h, 401, '기존 인증 브라우저에서 이용해 주세요.')
+      const { data: device, error: de } = await db.from('guest_access_devices')
+        .select('pass_id,revoked_at').eq('token_hash', await sha(body.deviceKey as string)).maybeSingle()
+      if (de) throw de
+      const visitor = device && !device.revoked_at ? await activePass(db, device.pass_id) : null
+      if (!visitor) return fail(h, 401, '기존 인증 브라우저에서 이용해 주세요.')
+      let share = await ownedInvite(db, visitor.pass.id)
+      if (!share) {
+        const id = crypto.randomUUID()
+        const name = visitor.name.trim().slice(0, 60) || '기존 등록 후보'
+        const { error: e } = await db.from('guest_referrers').insert({
+          id, name, invite_token_hash: await sha(await inviteSecret(id)), owner_pass_id: visitor.pass.id,
+        })
+        if (e && e.code !== '23505') throw e
+        share = await ownedInvite(db, visitor.pass.id)
+      }
+      if (!share || share.revoked_at) return fail(h, 403, '친구 공유 링크가 중지됐어요. 운영자에게 문의해 주세요.')
+      return output(h, 200, { url: guestUrl(req, await inviteSecret(share.id), 'invite') })
     }
 
     const actor = await verifiedAdmin(req)
@@ -184,23 +242,59 @@ Deno.serve(async req => {
         db.from('guest_access_requests').select(
           'id,visitor_name,applicant_kind,referrer_id,referrer_note,status,created_at,reviewed_at')
           .order('created_at', { ascending: false }).limit(200),
-        db.from('guest_referrers').select('id,name,created_at,revoked_at')
+        db.from('guest_referrers').select('id,name,created_at,revoked_at,owner_pass_id')
           .order('created_at', { ascending: false }).limit(200),
       ])
       if (requests.error || referrers.error) return fail(h, 503, '접속 신청을 불러오지 못했어요.')
       // Which existing person each approved visitor is linked to (pass.person_id).
       const requestIds = (requests.data ?? []).map(r => r.id)
       const { data: passes, error: passError } = requestIds.length
-        ? await db.from('guest_access_passes').select('request_id,person_id').in('request_id', requestIds)
+        ? await db.from('guest_access_passes').select('id,request_id,person_id,revoked_at').in('request_id', requestIds)
         : { data: [], error: null }
       if (passError) return fail(h, 503, '접속 신청을 불러오지 못했어요.')
-      const linked = new Map((passes ?? []).map(p => [p.request_id, p.person_id]))
+      const linked = new Map((passes ?? []).map(p => [p.request_id, p]))
       return output(h, 200, {
-        requests: (requests.data ?? []).map(r => ({ ...r, person_id: linked.get(r.id) ?? null })),
+        requests: (requests.data ?? []).map(r => ({ ...r,
+          person_id: linked.get(r.id)?.person_id ?? null, pass_id: linked.get(r.id)?.id ?? null,
+          active: Boolean(linked.get(r.id) && !linked.get(r.id)?.revoked_at && r.status === 'approved'),
+        })),
         referrers: await Promise.all((referrers.data ?? []).map(async r => ({
           ...r, url: guestUrl(req, await inviteSecret(r.id), 'invite'),
         }))),
       })
+    }
+    if (body.action === 'admin-add-introducer') {
+      if (!validName(body.name)) return fail(h, 400, '중간 주선자 이름을 확인해 주세요.')
+      const id = crypto.randomUUID()
+      const nonce = crypto.randomUUID()
+      const pass = crypto.randomUUID()
+      const share = crypto.randomUUID()
+      const token = await visitorSecret(id, nonce)
+      const { error } = await db.rpc('issue_guest_introducer', {
+        p_request: id, p_nonce: nonce, p_access_hash: await sha(token), p_pass: pass,
+        p_share: share, p_share_hash: await sha(await inviteSecret(share)),
+        p_name: (body.name as string).trim(), p_actor: actor,
+      })
+      if (error) return fail(h, 503, '중간 주선자 링크를 발급하지 못했어요.')
+      return output(h, 200, { id, url: guestUrl(req, token) })
+    }
+    // Explicitly confirm ownership of a legacy invite; never infer it from names.
+    if (body.action === 'admin-attach-share') {
+      if (typeof body.id !== 'string' || typeof body.requestId !== 'string') return fail(h, 400, '연결할 이용자를 확인해 주세요.')
+      const { data: r, error: re } = await db.from('guest_access_requests')
+        .select('id,applicant_kind,status,referrer_id').eq('id', body.requestId).maybeSingle()
+      if (re) throw re
+      if (!r || r.status !== 'approved' || r.applicant_kind !== 'introducer' || r.referrer_id !== body.id)
+        return fail(h, 409, '이 링크로 신청한 승인된 중간 주선자만 연결할 수 있어요.')
+      const { data: pass, error: pe } = await db.from('guest_access_passes')
+        .select('id,revoked_at').eq('request_id', r.id).maybeSingle()
+      if (pe) throw pe
+      if (!pass || pass.revoked_at || !await activePass(db, pass.id)) return fail(h, 409, '이용 중인 중간 주선자를 선택해 주세요.')
+      const { data: updated, error } = await db.from('guest_referrers')
+        .update({ owner_pass_id: pass.id }).eq('id', body.id).is('owner_pass_id', null).select('id').maybeSingle()
+      if (error?.code === '23505' || !updated && !error) return fail(h, 409, '이미 공유 링크가 연결돼 있어요.')
+      if (error) throw error
+      return output(h, 200, { done: true })
     }
     if (body.action === 'admin-add-referrer') {
       if (!validName(body.name, 60)) return fail(h, 400, '소개자 이름을 확인해 주세요.')
@@ -269,6 +363,9 @@ Deno.serve(async req => {
         if (own) return fail(h, 409, '본인이 직접 올린 프로필과 연결돼 있어 바꿀 수 없어요.')
       }
       if (personId !== null) {
+        const { data: r, error: re } = await db.from('guest_access_requests').select('applicant_kind').eq('id', body.id).maybeSingle()
+        if (re) throw re
+        if (r?.applicant_kind !== 'candidate') return fail(h, 409, '중간 주선자는 인물과 연결하지 않아요.')
         const { data: person } = await db.from('people').select('id').eq('id', personId).maybeSingle()
         if (!person) return fail(h, 404, '인물을 찾을 수 없어요.')
       }
