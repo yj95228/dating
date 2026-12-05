@@ -91,11 +91,11 @@ test('received interests cover only my people and never identify the requester',
     publicProfiles: new Map([[50, { gender: 'male', year: '1990' }]]),
   })
   assert.deepEqual(items, [
-    { requestId: 'r4', personId: 7, response: 'pending', createdAt: '2026-12-01T04:00:00Z',
+    { requestId: 'r4', personId: 7, response: 'pending', connected: true, createdAt: '2026-12-01T04:00:00Z',
       applicant: { kind: 'candidate', profile: null } },
-    { requestId: 'r2', personId: 8, myPersonName: '친구', response: 'accepted', createdAt: '2026-12-01T02:00:00Z',
+    { requestId: 'r2', personId: 8, myPersonName: '친구', response: 'accepted', connected: false, createdAt: '2026-12-01T02:00:00Z',
       applicant: { kind: 'introducer', profile: null } },
-    { requestId: 'r1', personId: 7, response: 'pending', createdAt: '2026-12-01T01:00:00Z',
+    { requestId: 'r1', personId: 7, response: 'pending', connected: false, createdAt: '2026-12-01T01:00:00Z',
       applicant: { kind: 'candidate', profile: { gender: 'male', year: '1990' } } },
   ])
   const keys = JSON.stringify(items)

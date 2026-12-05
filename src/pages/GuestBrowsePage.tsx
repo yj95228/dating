@@ -676,10 +676,10 @@ export default function GuestBrowsePage() {
               style={{ display: 'block', width: '100%', padding: '13px 14px', fontSize: 14,
                 marginBottom: 16, textAlign: 'left' }}>
               💌 받은 관심
-              {interests.filter(item => item.response === 'pending').length > 0 && (
+              {interests.filter(item => item.response === 'pending' && !item.connected).length > 0 && (
                 <span style={{ marginLeft: 8, padding: '2px 8px', borderRadius: 10, fontSize: 12,
                   fontWeight: 700, background: '#f472b6', color: '#1a1830' }}>
-                  {interests.filter(item => item.response === 'pending').length}
+                  {interests.filter(item => item.response === 'pending' && !item.connected).length}
                 </span>
               )}
               <span style={{ float: 'right', color: '#c4b5fd' }}>›</span>
