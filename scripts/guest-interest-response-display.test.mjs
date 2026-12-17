@@ -24,7 +24,11 @@ test('response labels are independent of whether the person or admin answered', 
 })
 
 test('unanswered interest actions have neutral styles, without preselection', () => {
-  const buttons = admin.slice(admin.indexOf("{choice.response === 'pending' && ("), admin.indexOf("{choice.response === 'accepted' && (() =>"))
+  const pendingStart = admin.indexOf("{open && choice.response === 'pending' && (")
+  const acceptedStart = admin.indexOf("{open && choice.response === 'accepted' && (() =>", pendingStart)
+  assert.ok(pendingStart >= 0 && acceptedStart > pendingStart, 'only open requests offer response and match actions')
+  assert.match(admin, /const open = req\.status === 'new' \|\| req\.status === 'checking'/)
+  const buttons = admin.slice(pendingStart, acceptedStart)
   assert.match(buttons, /respondFor\(req.id, choice.person_id, value\)/)
   assert.doesNotMatch(buttons, /value === 'accepted'\s*\?\s*\{/)
   assert.match(received, /aria-pressed=\{current\}/)

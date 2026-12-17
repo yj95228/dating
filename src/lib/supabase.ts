@@ -18,7 +18,12 @@ const guestFunctionSuffix = import.meta.env.VITE_GUEST_FUNCTION_SUFFIX === '-pre
   || (import.meta.env.VITE_VERCEL_ENV === 'preview'
     && import.meta.env.VITE_VERCEL_GIT_COMMIT_REF === PREVIEW_FUNCTION_BRANCH)
   ? '-preview' : ''
-export const guestFn = (name: 'guest-share' | 'guest-consent' | 'guest-portal') => name + guestFunctionSuffix
+export const guestFn = (name: 'guest-share' | 'guest-consent' | 'guest-portal') => {
+  // This branch changes only the portal; keep the existing browse/consent functions.
+  const portalPreview = name === 'guest-portal' && import.meta.env.VITE_VERCEL_ENV === 'preview'
+    && import.meta.env.VITE_VERCEL_GIT_COMMIT_REF === 'feat/introducer-access-management'
+  return name + (portalPreview ? '-preview' : guestFunctionSuffix)
+}
 
 export const supabase = createClient(
   supabaseUrl ?? 'https://placeholder.supabase.co',
