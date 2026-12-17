@@ -1,10 +1,26 @@
-import { useState, useEffect, useCallback, useContext, createContext, ReactNode, createElement } from 'react'
+import { useState, useEffect, useCallback, useRef, useContext, createContext, ReactNode, createElement } from 'react'
 import { guestFn, supabase } from '@/lib/supabase'
 import type { Person, Match, Registrant, PersonInsert, MatchInsert, MatchResult, PersonStatus, UserRole, Gender } from '@/types'
+
+import type { AppBootstrap, MatchStats } from './useAuth'
+
+const emptyStats: MatchStats = { total: 0, success: 0, ongoing: 0 }
+function normalizePeople(people: Person[], canManage: boolean): Person[] {
+  return people.map(person => ({
+    ...person,
+    name: canManage && 'name' in person ? person.name : null,
+    photos: canManage && 'photos' in person && Array.isArray(person.photos) ? person.photos : [],
+  }))
+}
 
 interface DataContextValue {
   people: Person[]
   matches: Match[]
+  matchStats: MatchStats
+  matchesRequired: boolean
+  matchesLoaded: boolean
+  matchesError: boolean
+  loadMatches: () => Promise<void>
   loading: boolean
   initialized: boolean
   error: string | null
@@ -40,8 +56,10 @@ function logReadError(error: unknown, status: number | undefined, attempt: numbe
   console.warn('Failed to load app data', { status, code, attempt, type: error instanceof Error ? error.name : undefined })
 }
 
-export function DataProvider({ children, role, viewerGender }: { children: ReactNode; role: UserRole; viewerGender: Gender | null }) {
-  const value = useDataInternal(role, viewerGender)
+export function DataProvider({ children, role, viewerGender, initialData, matchesRequired = false, registrantsRequired = false }: {
+  children: ReactNode; role: UserRole; viewerGender: Gender | null; initialData?: AppBootstrap; matchesRequired?: boolean; registrantsRequired?: boolean
+}) {
+  const value = useDataInternal(role, viewerGender, initialData, matchesRequired, registrantsRequired)
   return createElement(DataContext.Provider, { value }, children)
 }
 
@@ -51,16 +69,45 @@ export function useData(): DataContextValue {
   return ctx
 }
 
-function useDataInternal(role: UserRole, viewerGender: Gender | null): DataContextValue {
-  const [people, setPeople] = useState<Person[]>([])
+function useDataInternal(role: UserRole, viewerGender: Gender | null, initialData: AppBootstrap | undefined, matchesRequired: boolean, registrantsRequired: boolean): DataContextValue {
+  // Keep the verified bootstrap in memory only; the keyed provider is remounted on account/role changes.
+  const [seed] = useState(initialData)
+  const [people, setPeople] = useState<Person[]>(() => normalizePeople(seed?.people ?? [], role === 'admin'))
   const [matches, setMatches] = useState<Match[]>([])
-  const [loading, setLoading] = useState(true)
-  const [initialized, setInitialized] = useState(false)
+  const [loading, setLoading] = useState(!seed)
+  const [initialized, setInitialized] = useState(Boolean(seed))
   const [error, setError] = useState<string | null>(null)
   const canManage = role === 'admin'
   const [registrants, setRegistrants] = useState<Record<string, Registrant>>({})
+  const [matchesLoaded, setMatchesLoaded] = useState(!canManage)
+  const [matchesError, setMatchesError] = useState(false)
+  const matchFlight = useRef<Promise<void> | null>(null)
+  const matchStats = matchesLoaded ? {
+    total: matches.length,
+    success: matches.filter(m => m.result === '성공').length,
+    ongoing: matches.filter(m => m.result === '진행중').length,
+  } : seed?.matchStats ?? emptyStats
 
-  const fetchAll = useCallback(async () => {
+  const loadMatches = useCallback((): Promise<void> => {
+    if (!canManage) return Promise.resolve()
+    if (matchFlight.current) return matchFlight.current
+    setMatchesError(false)
+    const request = (async () => {
+      try {
+        const { data, error } = await supabase.from('matches').select('*').order('created_at', { ascending: false })
+        if (error) throw error
+        setMatches(data ?? [])
+        setMatchesLoaded(true)
+      } catch {
+        setMatchesError(true)
+      }
+    })()
+    matchFlight.current = request
+    void request.then(() => { if (matchFlight.current === request) matchFlight.current = null })
+    return request
+  }, [canManage])
+
+  const fetchAll = useCallback(async (includeMatches = true) => {
     setLoading(true)
     setError(null)
     try {
@@ -73,7 +120,7 @@ function useDataInternal(role: UserRole, viewerGender: Gender | null): DataConte
 
           const [peopleResult, matchResult] = await Promise.all([
             peopleQuery,
-            canManage
+            canManage && includeMatches
               ? supabase.from('matches').select('*').order('created_at', { ascending: false })
               : Promise.resolve({ data: [] as Match[], error: null, status: 200 }),
           ])
@@ -81,12 +128,12 @@ function useDataInternal(role: UserRole, viewerGender: Gender | null): DataConte
           const { data: m, error: me } = matchResult
           if (pe) { status = peopleResult.status; throw pe }
           if (me) { status = matchResult.status; throw me }
-          setPeople((p ?? []).map((person) => ({
-            ...person,
-            name: canManage && 'name' in person ? person.name : null,
-            photos: canManage && 'photos' in person && Array.isArray(person.photos) ? person.photos : [],
-          })) as Person[])
-          setMatches(m ?? [])
+          setPeople(normalizePeople((p ?? []) as Person[], canManage))
+          if (includeMatches || !canManage) {
+            setMatches(m ?? [])
+            setMatchesLoaded(true)
+            setMatchesError(false)
+          }
           setInitialized(true)
           return
         } catch (e) {
@@ -103,11 +150,16 @@ function useDataInternal(role: UserRole, viewerGender: Gender | null): DataConte
     }
   }, [canManage])
 
-  useEffect(() => { fetchAll() }, [fetchAll])
+  useEffect(() => { if (!seed) void fetchAll() }, [fetchAll, seed])
+  useEffect(() => {
+    if (initialized && !loading && matchesRequired && !matchesLoaded) void loadMatches()
+  }, [initialized, loading, matchesRequired, matchesLoaded, loadMatches])
+
+  const needsRegistrants = people.some(person => Boolean(person.registered_by_pass_id)) || registrantsRequired
 
   // Labels for people registered by guests. Failure only means no labels are shown.
   useEffect(() => {
-    if (!canManage) { setRegistrants({}); return }
+    if (!canManage || !initialized || !needsRegistrants) { setRegistrants({}); return }
     let cancelled = false
     void (async () => {
       try {
@@ -119,13 +171,13 @@ function useDataInternal(role: UserRole, viewerGender: Gender | null): DataConte
       } catch { /* Labels are optional. */ }
     })()
     return () => { cancelled = true }
-  }, [canManage])
+  }, [canManage, initialized, needsRegistrants])
 
   const addPerson = async (data: PersonInsert) => {
     if (!canManage) throw new Error('Permission denied')
     const { error } = await supabase.from('people').insert(data)
     if (error) throw error
-    await fetchAll()
+    await fetchAll(false)
   }
 
   const updatePerson = async (id: number, data: PersonInsert) => {
@@ -138,7 +190,7 @@ function useDataInternal(role: UserRole, viewerGender: Gender | null): DataConte
       .update(changes)
       .eq('id', id)
     if (error) throw error
-    await fetchAll()
+    await fetchAll(false)
   }
 
   const deletePerson = async (id: number) => {
@@ -155,7 +207,7 @@ function useDataInternal(role: UserRole, viewerGender: Gender | null): DataConte
       .update({ status })
       .eq('id', id)
     if (error) throw error
-    await fetchAll()
+    await fetchAll(false)
   }
 
   // The atomic RPC checks admin access and the full group before changing ranks.
@@ -195,8 +247,10 @@ function useDataInternal(role: UserRole, viewerGender: Gender | null): DataConte
   }
 
   return {
-    people, matches, loading, initialized, error, role, viewerGender, canManage, registrants, refetch: fetchAll,
+    people, matches, matchStats, matchesRequired, matchesLoaded, matchesError, loadMatches,
+    loading, initialized, error, role, viewerGender, canManage, registrants, refetch: fetchAll,
     addPerson, updatePerson, deletePerson, updatePersonStatus, reorderPeople,
     addMatch, updateMatchResult, deleteMatch,
   }
 }
+
