@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useData } from '@/hooks/useData'
 import { guestFn, supabase } from '@/lib/supabase'
+import { loadGuestInterestCounts } from '@/lib/guestInterestCounts'
 import { getPersonDisplayName } from '@/constants'
 import { S } from '@/styles'
 
@@ -93,18 +94,10 @@ export default function AdminGuestPage() {
     if (!canManage) return
     let cancelled = false
     const refreshCounts = async () => {
-      const names = ['new', 'checking', 'connected', 'closed'] as const
-      const results = await Promise.all(names.map(status =>
-        supabase.from('guest_interest_requests').select('id', { count: 'exact', head: true })
-          .eq('status', status)))
-      if (cancelled) return
-      if (results.some(result => result.error)) return
-      setCounts({
-        new: results[0].count ?? 0,
-        checking: results[1].count ?? 0,
-        connected: results[2].count ?? 0,
-        closed: results[3].count ?? 0,
-      })
+      try {
+        const next = await loadGuestInterestCounts(supabase)
+        if (!cancelled && next) setCounts(next)
+      } catch { /* Keep the previous totals on a transient request failure. */ }
     }
     void refreshCounts()
     return () => { cancelled = true }
@@ -676,4 +669,5 @@ export default function AdminGuestPage() {
     </div>
   )
 }
+
 

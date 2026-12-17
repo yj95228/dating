@@ -279,11 +279,14 @@ const visiblePeopleForVisitor = async (
   admin: ReturnType<typeof adminClient>, personId: number | null,
   approved?: PublicPerson[],
 ): Promise<PublicPerson[]> => {
-  const people = approved ?? await approvedPeople(admin)
-  if (personId === null) return people
-  const { data: matches, error } = await admin.from('matches')
-    .select('male_id,female_id')
-    .or(`male_id.eq.${personId},female_id.eq.${personId}`)
+  const peoplePromise = approved ? Promise.resolve(approved) : approvedPeople(admin)
+  if (personId === null) return peoplePromise
+  // Independent reads can overlap; a failure still blocks the entire list.
+  const [people, { data: matches, error }] = await Promise.all([
+    peoplePromise,
+    admin.from('matches').select('male_id,female_id')
+      .or(`male_id.eq.${personId},female_id.eq.${personId}`),
+  ])
   // Fail closed: a database error must never expose an unfiltered list.
   if (error) throw error
   return hideMatchedProfiles(people, personId, matches ?? [])
@@ -363,6 +366,22 @@ const registrationFor = async (db: ReturnType<typeof adminClient>, visitor: Visi
     .select('id', { count: 'exact', head: true }).eq('registered_by_pass_id', visitor.passId)
   if (error) throw error
   return registrationStatus(kind, count ?? 0, visitor.personId)
+}
+// The browse response needs both the owned IDs and an exact registration count.
+// Fetch these together; keep the mutation path's registrationFor check separate.
+const browseOwnership = async (db: ReturnType<typeof adminClient>, visitor: Visitor) => {
+  const kind = registrationKindFor({ request_id: visitor.requestId }, visitor.kind)
+  const fallback = { registration: kind ? null : registrationStatus(null, 0, visitor.personId),
+    mine: new Set<number>() }
+  try {
+    const { data, error, count } = await db.from('people')
+      .select('id', { count: 'exact' }).eq('registered_by_pass_id', visitor.passId)
+    if (error) return fallback
+    return {
+      registration: kind && count === null ? null : registrationStatus(kind, kind ? count ?? 0 : 0, visitor.personId),
+      mine: new Set((data ?? []).map(row => Number(row.id))),
+    }
+  } catch { return fallback }
 }
 // Must stay identical to hmac() in supabase/functions/guest-consent/index.ts,
 // which is what validates /consent/<personId>-<code> links.
@@ -619,18 +638,11 @@ Deno.serve(async request => {
 
     if (payload.action === 'browse') {
       // Candidate consent, not any access link, authorizes disclosure.
-      const people = await visiblePeopleForVisitor(admin, visitor!.personId)
-      // Registration info is an optional UI hint: never let it break browsing
-      // (e.g. Edge Function deployed before the registration migration).
-      let registration = null
-      try { registration = await registrationFor(admin, visitor!) } catch { registration = null }
-      // Same kind of hint: mark listed people this pass registered.
-      let mine = new Set<number>()
-      try {
-        const { data, error } = await admin.from('people').select('id')
-          .eq('registered_by_pass_id', visitor!.passId)
-        if (!error) mine = new Set((data ?? []).map(row => Number(row.id)))
-      } catch { mine = new Set() }
+      const [people, { registration, mine }] = await Promise.all([
+        visiblePeopleForVisitor(admin, visitor!.personId),
+        // The ownership hints may fail without affecting authorized browsing.
+        browseOwnership(admin, visitor!),
+      ])
       return response(headers, 200, { people: people.map(p => ({
         id: p.id, sort_order: p.sort_order, ...publicProfile(p),
         ...(mine.has(p.id) ? { mine: true } : {}),
@@ -1085,3 +1097,4 @@ Deno.serve(async request => {
     return failure(headers, 500, '요청을 처리하지 못했어요. 다시 시도해 주세요.')
   }
 })
+
