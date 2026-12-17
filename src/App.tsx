@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import { DataProvider } from '@/hooks/useData'
 import { useAuth } from '@/hooks/useAuth'
 import AuthCallback from './pages/AuthCallback'
@@ -17,7 +17,10 @@ import SettingsPage from '@/pages/SettingsPage'
 import PwaUpdateNotice from '@/components/PwaUpdateNotice'
 
 function AuthGate() {
-  const { user, role, loading, signOut } = useAuth()
+  const { user, role, loading, signOut, bootstrap } = useAuth()
+  const { pathname } = useLocation()
+  const route = pathname.replace(/\/+$/, '')
+  const matchesRequired = role === 'admin' && (route === '/matches' || route === '/requests' || /^\/people\/[^/]+$/.test(route))
   const savedGender = user?.user_metadata?.gender
   const viewerGender = savedGender === 'male' || savedGender === 'female' ? savedGender : null
 
@@ -30,7 +33,7 @@ function AuthGate() {
   if (!user) return <LoginPage />
 
   return (
-    <DataProvider key={`${user.id}:${role}`} role={role} viewerGender={viewerGender}>
+    <DataProvider key={`${user.id}:${role}`} role={role} viewerGender={viewerGender} initialData={bootstrap?.userId === user.id && bootstrap.role === role ? bootstrap : undefined} matchesRequired={matchesRequired} registrantsRequired={route === '/requests'}>
       <Routes>
         <Route path="/login" element={<Navigate to="/people" replace />} />
         <Route path="/" element={<Layout user={user} onSignOut={signOut} />}>
@@ -70,3 +73,4 @@ export default function App() {
     </>
   )
 }
+

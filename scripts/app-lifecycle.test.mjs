@@ -18,14 +18,15 @@ const deferred = () => {
 
 // Render the real App, data provider, Layout, PeoplePage and PersonForm together.
 // Only external services, the browser location/storage and host DOM are replaced.
-async function mountApp({ storage = new Map(), accountId = 'admin-a', initialRole = 'admin', legacyStorage = new Map(), initialPath = '/people', signedIn = true, initialDataErrors = [] } = {}) {
+async function mountApp({ storage = new Map(), accountId = 'admin-a', initialRole = 'admin', legacyStorage = new Map(), initialPath = '/people', signedIn = true, initialDataErrors = [], bootstrapEnabled = false } = {}) {
   const account = { id: accountId, email: 'test@example.test', user_metadata: {} }
   const listeners = new Set()
   const cache = new Map()
   const modalNodes = []
   const pendingQueries = []
   const timers = new Map()
-  let dataReads = 0
+  let dataReads = 0, navigate
+  const tablesRead = [], rpcCalls = []
   const dataErrors = [...initialDataErrors]
   let role = initialRole, roleError = false, holdData = false, saveError = false, timerId = 0, data
   const supabase = {
@@ -37,11 +38,19 @@ async function mountApp({ storage = new Map(), accountId = 'admin-a', initialRol
       },
       signOut: async () => { for (const listener of listeners) listener('SIGNED_OUT', null) },
     },
-    rpc: async () => ({ data: roleError ? null : role, error: roleError ? { message: 'network unavailable' } : null }),
+    rpc: async (name) => {
+      rpcCalls.push(name)
+      if (name === 'get_app_bootstrap' && bootstrapEnabled && !roleError) return {
+        data: { role, people: [], matchStats: role === 'admin' ? { total: 3, success: 1, ongoing: 2 } : { total: 0, success: 0, ongoing: 0 } },
+        error: null,
+      }
+      return { data: roleError ? null : role, error: roleError ? { message: 'network unavailable' } : null }
+    },
     from: (table) => ({
       select: () => ({
         order: () => {
           dataReads++
+          tablesRead.push(table)
           const failure = dataErrors.shift()
           if (failure) return Promise.resolve({ data: null, error: { code: failure.code, message: 'test failure' }, status: failure.status })
           if (holdData) {
@@ -108,7 +117,7 @@ async function mountApp({ storage = new Map(), accountId = 'admin-a', initialRol
   const { DataProvider, useData } = load(path.join(src, 'hooks/useData.ts'))
   // Capture the actual context so the test can trigger a background refetch.
   const originalCreateElement = React.createElement
-  function CaptureData() { data = useData(); return null }
+  function CaptureData() { data = useData(); navigate = Router.useNavigate(); return null }
   function CapturedProvider(props) {
     return originalCreateElement(DataProvider, props,
       originalCreateElement(CaptureData), props.children)
@@ -149,6 +158,10 @@ async function mountApp({ storage = new Map(), accountId = 'admin-a', initialRol
   return {
     flush, storage,
     get dataReads() { return dataReads },
+    tablesRead, rpcCalls,
+    get matchStats() { return data.matchStats },
+    get matchesLoaded() { return data.matchesLoaded },
+    async navigate(path) { await flush(() => navigate(path)); await flush() },
     async retryData() {
       await flush(() => renderer.root.findAllByType('button').find(node => node.props.children === '다시 시도').props.onClick())
       await settleData()
@@ -395,5 +408,47 @@ test('permission errors do not retry automatically', async () => {
   try {
     assert.equal(app.dataReads, 1)
     assert.match(app.text, /다시 시도/)
+  } finally { await app.cleanup() }
+})
+
+
+
+test('bootstrap renders people without another people or matches read, then loads matches on navigation', async () => {
+  const app = await mountApp({ bootstrapEnabled: true })
+  try {
+    assert.deepEqual(app.rpcCalls, ['get_app_bootstrap'])
+    assert.deepEqual(app.tablesRead, [])
+    assert.equal(app.matchStats.total, 3)
+    assert.equal(app.matchStats.success, 1)
+    assert.equal(app.matchStats.ongoing, 2)
+    assert.equal(app.matchesLoaded, false)
+    assert.match(app.text, /등록된 인물이 없어요/)
+    await app.navigate('/matches')
+    assert.deepEqual(app.tablesRead, ['matches'])
+    assert.equal(app.matchesLoaded, true)
+    await app.navigate('/people')
+    await app.navigate('/matches')
+    assert.deepEqual(app.tablesRead, ['matches'])
+  } finally { await app.cleanup() }
+})
+
+test('viewer bootstrap does not fetch private people or matches', async () => {
+  const app = await mountApp({ bootstrapEnabled: true, initialRole: 'viewer' })
+  try {
+    assert.deepEqual(app.rpcCalls, ['get_app_bootstrap'])
+    assert.deepEqual(app.tablesRead, [])
+    assert.equal(app.matchStats.total, 0)
+    assert.match(app.text, /등록된 인물이 없어요/)
+  } finally { await app.cleanup() }
+})
+
+test('match load failure does not show an incorrect empty match list and can be retried', async () => {
+  const app = await mountApp({ bootstrapEnabled: true, initialPath: '/matches', initialDataErrors: [{status: 503}] })
+  try {
+    assert.equal(app.matchesLoaded, false)
+    assert.match(app.text, /매칭 데이터를 불러오지 못했어요/)
+    await app.retryData()
+    assert.equal(app.matchesLoaded, true)
+    assert.deepEqual(app.tablesRead, ['matches', 'matches'])
   } finally { await app.cleanup() }
 })

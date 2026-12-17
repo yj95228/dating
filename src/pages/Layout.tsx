@@ -4,7 +4,7 @@ import { useData } from '@/hooks/useData'
 import type { User } from '@supabase/supabase-js'
 
 export default function Layout({ user, onSignOut }: { user: User; onSignOut: () => unknown }) {
-  const { matches, canManage, role, loading, initialized, error, refetch } = useData()
+  const { matchStats: stats, matchesRequired, matchesLoaded, matchesError, loadMatches, canManage, role, loading, initialized, error, refetch } = useData()
   const location = useLocation()
   
   // 프로필 드롭다운 메뉴 상태 관리
@@ -39,12 +39,6 @@ export default function Layout({ user, onSignOut }: { user: User; onSignOut: () 
   }, [location.pathname])
 
   const isDetail = location.pathname.startsWith('/people/') && location.pathname !== '/people'
-
-  const stats = {
-    total: matches.length,
-    success: matches.filter((m) => m.result === '성공').length,
-    ongoing: matches.filter((m) => m.result === '진행중').length,
-  }
 
   if (loading && !initialized) return (
     <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#5a5a80', fontSize: 14, fontFamily: "'Noto Sans KR', sans-serif" }}>
@@ -182,8 +176,15 @@ export default function Layout({ user, onSignOut }: { user: User; onSignOut: () 
             <button type="button" onClick={() => void refetch()} style={{ color: '#e9ddff', background: 'transparent', border: 0, textDecoration: 'underline', cursor: 'pointer', fontSize: 'inherit' }}>다시 시도</button>
           </div>
         )}
-        <Outlet />
+        {matchesRequired && !matchesLoaded ? (
+          <div role="status" style={{ color: '#a0a0b8', textAlign: 'center', padding: 20 }}>
+            {matchesError ? <>매칭 데이터를 불러오지 못했어요.{' '}
+              <button type="button" onClick={() => void loadMatches()} style={{ color: '#e9ddff', background: 'transparent', border: 0, textDecoration: 'underline', cursor: 'pointer' }}>다시 시도</button>
+            </> : '매칭 불러오는 중...'}
+          </div>
+        ) : <Outlet />}
       </div>
     </div>
   )
 }
+

@@ -17,10 +17,10 @@ const deferred = () => {
   return { promise, resolve, reject }
 }
 const user = (id = 'a', metadata = {}) => ({ id, user_metadata: metadata })
-const session = (value) => value ? { user: value } : null
+const session = (value, accessToken) => value ? { user: value, access_token: accessToken } : null
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 
-function harness(url = 'https://example.test/people') {
+function harness(url = 'https://example.test/people', { bootstrapEnabled = false } = {}) {
   const initial = deferred()
   const states = []
   const updates = []
@@ -39,8 +39,9 @@ function harness(url = 'https://example.test/people') {
       signOut: async () => callback('SIGNED_OUT', null),
     },
     rpc: (name) => {
-      assert.equal(name, 'current_user_role')
-      const request = deferred()
+      if (name === 'get_app_bootstrap' && !bootstrapEnabled) return Promise.resolve({ data: null, error: { code: 'PGRST202' } })
+      assert.ok(name === 'current_user_role' || name === 'get_app_bootstrap')
+      const request = { ...deferred(), name }
       requests.push(request)
       return request.promise
     },
@@ -74,7 +75,8 @@ function harness(url = 'https://example.test/people') {
     initial, requests, updates, logs, location,
     get state() { return { user: states[0], role: states[1], loading: states[2] } },
     get unsubscribed() { return unsubscribed },
-    emit(event, value) { return callback(event, session(value)) },
+    get bootstrap() { return states[3] },
+    emit(event, value, token) { return callback(event, session(value, token)) },
     async runTimers() {
       const pending = [...timers.values()]
       timers.clear()
@@ -275,5 +277,49 @@ test('a different account does not inherit a pending recovery redirect', async (
   h.emit('PASSWORD_RECOVERY', user())
   await h.login(user('b'))
   assert.equal(h.location.href, 'https://example.test/people')
+  h.cleanup()
+})
+
+
+
+test('identical simultaneous login events share exactly one bootstrap request', async () => {
+  const h = harness(undefined, { bootstrapEnabled: true })
+  h.emit('INITIAL_SESSION', user(), 'same-session')
+  await h.runTimers()
+  h.emit('SIGNED_IN', user(), 'same-session')
+  await h.runTimers()
+  assert.equal(h.requests.length, 1)
+  assert.equal(h.requests[0].name, 'get_app_bootstrap')
+  h.requests[0].resolve({ data: { role: 'admin', people: [], matchStats: { total: 3, success: 1, ongoing: 2 } }, error: null })
+  await tick()
+  assert.equal(h.state.role, 'admin')
+  assert.equal(h.state.loading, false)
+  assert.equal(h.bootstrap.userId, 'a')
+  assert.equal(h.bootstrap.matchStats.total, 3)
+  h.emit('TOKEN_REFRESHED', user(), 'new-token')
+  await h.runTimers()
+  assert.equal(h.requests[1].name, 'current_user_role')
+  h.requests[1].resolve({ data: 'viewer', error: null })
+  await tick()
+  assert.equal(h.bootstrap, null)
+  assert.equal(h.state.role, 'viewer')
+  h.cleanup()
+})
+
+test('a different login token or account cannot reuse an old bootstrap', async () => {
+  const h = harness(undefined, { bootstrapEnabled: true })
+  h.emit('INITIAL_SESSION', user('a'), 'token-a')
+  await h.runTimers()
+  h.emit('SIGNED_IN', user('b'), 'token-b')
+  await h.runTimers()
+  assert.equal(h.requests.length, 2)
+  h.requests[0].resolve({ data: { role: 'admin', people: [], matchStats: { total: 3, success: 1, ongoing: 2 } }, error: null })
+  await tick()
+  assert.equal(h.state.user, null)
+  assert.equal(h.bootstrap, null)
+  h.requests[1].resolve({ data: { role: 'viewer', people: [], matchStats: { total: 0, success: 0, ongoing: 0 } }, error: null })
+  await tick()
+  assert.equal(h.state.user.id, 'b')
+  assert.equal(h.bootstrap.userId, 'b')
   h.cleanup()
 })
