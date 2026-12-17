@@ -74,7 +74,7 @@ export type RequestRow = {
 }
 export type ReceivedInterest = {
   requestId: string; personId: number; myPersonName?: string
-  response: string; createdAt: string
+  response: string; connected: boolean; createdAt: string
   applicant: { kind: string; profile: Record<string, unknown> | null }
 }
 export const buildReceivedInterests = (input: {
@@ -98,6 +98,7 @@ export const buildReceivedInterests = (input: {
       personId,
       ...(isSelf ? {} : { myPersonName: input.registeredNames.get(personId)! }),
       response: choice.response ?? 'pending',
+      connected: request.status === 'connected',
       createdAt: request.created_at,
       applicant: {
         kind: request.applicant_kind,

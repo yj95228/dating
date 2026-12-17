@@ -21,11 +21,9 @@ interface Choice {
   responded_at: string | null
   responded_by: 'person' | 'admin' | null
 }
-const responderLabel = { person: '본인', admin: '운영자' } as const
 const choiceStatus = (choice: Choice) => {
   if (choice.response === 'pending') return '응답 대기'
-  const by = choice.responded_by ? ` · ${responderLabel[choice.responded_by]}` : ''
-  return (choice.response === 'accepted' ? '수락' : '거절') + by
+  return choice.response === 'accepted' ? '수락' : '거절'
 }
 type AccessRequest = {
   id: string; visitor_name: string; applicant_kind: 'candidate' | 'introducer'
@@ -220,6 +218,11 @@ export default function AdminGuestPage() {
     setNotice('소개 링크를 중지했어요.')
     refreshAccess()
   })
+  const confirmConnection = (id: string) => {
+    const selected = choices.filter(choice => choice.request_id === id)
+    return (selected.length > 0 && selected.every(choice => choice.response === 'accepted'))
+      || window.confirm('아직 수락하지 않았거나 거절한 상대가 있어요. 소개 완료로 변경하면 이 신청의 수락·거절을 바꿀 수 없어요. 계속할까요?')
+  }
   const ownedShare = (item: AccessRequest) =>
     referrers.find(ref => ref.owner_pass_id && ref.owner_pass_id === item.pass_id)
   const possibleLegacyShare = (item: AccessRequest) =>
@@ -241,6 +244,7 @@ export default function AdminGuestPage() {
     setNotice('친구 공유 링크를 복사했어요.')
   })
   const updateRequest = (id: string, changes: Partial<Interest>) => run(async () => {
+    if (changes.status === 'connected' && !confirmConnection(id)) return
     const { error: updateError } = await supabase.from('guest_interest_requests')
       .update(changes).eq('id', id)
     if (updateError) throw updateError
@@ -281,6 +285,7 @@ export default function AdminGuestPage() {
       : { male_id: chosen.id, female_id: applicant.id }
   }
   const registerMatch = (requestId: string, pair: { male_id: number; female_id: number }) => run(async () => {
+    if (!confirmConnection(requestId)) return
     await addMatch({ ...pair, result: '진행중', note: '관심 신청 수락' })
     const { error: updateError } = await supabase.from('guest_interest_requests')
       .update({ status: 'connected' }).eq('id', requestId)
@@ -501,7 +506,8 @@ export default function AdminGuestPage() {
         {requests.map(req => {
           const chosen = choices.filter(choice => choice.request_id === req.id)
           const connected = people.find(p => p.id === req.applicant_person_id)
-          const mutual = chosen.length > 0 && chosen.every(choice => choice.response === 'accepted')
+          const open = req.status === 'new' || req.status === 'checking'
+          const mutual = open && chosen.length > 0 && chosen.every(choice => choice.response === 'accepted')
           return (
             <details key={req.id} style={{ ...S.card, padding: '12px 14px', marginBottom: 9,
               ...(mutual ? { border: '1px solid #6ee7b7' } : {}) }}>
@@ -551,24 +557,21 @@ export default function AdminGuestPage() {
                         </span>
                       </div>
                       {/* Only while unanswered: the operator answers for a person who doesn't respond. */}
-                      {choice.response === 'pending' && (
+                      {open && choice.response === 'pending' && (
                         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
                           {(['accepted', 'declined'] as const).map(value => (
                             <button key={value} type="button" disabled={busy}
                               onClick={() => void respondFor(req.id, choice.person_id, value)}
                               style={{ padding: '5px 14px', borderRadius: 8, fontSize: 12,
                                 fontWeight: 700, fontFamily: 'inherit', cursor: 'pointer',
-                                ...(value === 'accepted'
-                                  ? { color: '#d1fae5', background: 'rgba(16,185,129,0.22)',
-                                      border: '1px solid rgba(110,231,183,0.45)' }
-                                  : { color: '#e5e1f5', background: 'rgba(255,255,255,0.05)',
-                                      border: '1px solid rgba(255,255,255,0.14)' }) }}>
+                                color: '#e5e1f5', background: 'rgba(255,255,255,0.05)',
+                                border: '1px solid rgba(255,255,255,0.14)' }}>
                               {value === 'accepted' ? '수락' : '거절'}
                             </button>
                           ))}
                         </div>
                       )}
-                      {choice.response === 'accepted' && (() => {
+                      {open && choice.response === 'accepted' && (() => {
                         const pair = matchPair(req.applicant_person_id, choice.person_id)
                         if (!pair) return (
                           <p style={{ fontSize: 11, color: '#a9a3c9', margin: '6px 0 0', lineHeight: 1.6 }}>
@@ -673,3 +676,4 @@ export default function AdminGuestPage() {
     </div>
   )
 }
+
