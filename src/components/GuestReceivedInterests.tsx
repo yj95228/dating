@@ -15,7 +15,9 @@ export type ReceivedInterest = {
 
 interface Props {
   deviceKey: string
-  interests: ReceivedInterest[]
+  interests: ReceivedInterest[] | null
+  loading: boolean
+  loadError: string
   onBack: () => void
   onReload: () => Promise<void>
 }
@@ -23,7 +25,7 @@ interface Props {
 // One request can reach several of my people, so the pair identifies a row.
 const keyOf = (item: ReceivedInterest) => `${item.requestId}:${item.personId}`
 
-export default function GuestReceivedInterests({ deviceKey, interests, onBack, onReload }: Props) {
+export default function GuestReceivedInterests({ deviceKey, interests, loading, loadError, onBack, onReload }: Props) {
   const [busyKey, setBusyKey] = useState('')
   const [messages, setMessages] = useState<Record<string, string>>({})
   const busy = useRef(false)
@@ -51,10 +53,14 @@ export default function GuestReceivedInterests({ deviceKey, interests, onBack, o
       <p style={{ fontSize: 12, color: '#a9a3c9', lineHeight: 1.75, margin: '0 0 16px' }}>
         내 프로필에 온 관심과 소개 진행 상태를 확인해 주세요.
       </p>
-      {interests.length === 0 && (
+      {loading && <p role="status" style={{ fontSize: 12, color: '#a9a3c9' }}>받은 관심을 불러오는 중...</p>}
+      {loadError && <p role="alert" style={{ color: '#f87171', fontSize: 12 }}>
+        {loadError} <button type="button" className="btn-outline" disabled={loading} onClick={() => void onReload()}>다시 시도</button>
+      </p>}
+      {!loading && !loadError && interests?.length === 0 && (
         <p style={{ color: '#a9a3c9', fontSize: 13, lineHeight: 1.8 }}>아직 받은 관심이 없어요.</p>
       )}
-      {interests.map(item => {
+      {(interests ?? []).map(item => {
         const key = keyOf(item)
         const kindLabel = item.applicant.kind === 'introducer' ? '소개자' : '참여자'
         const target = item.myPersonName ? `${item.myPersonName}님에게 온 관심` : '내 프로필에 온 관심'

@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { useData } from '@/hooks/useData'
 import { guestFn, supabase } from '@/lib/supabase'
 import { loadGuestInterestCounts } from '@/lib/guestInterestCounts'
+import { isTransientRead, ReadFailure, retryRead } from '@/lib/retryRead'
 import { getPersonDisplayName } from '@/constants'
 import { S } from '@/styles'
 
@@ -86,6 +87,7 @@ export default function AdminGuestPage() {
   })
   const [reloadKey, setReloadKey] = useState(0)
   const [listLoading, setListLoading] = useState(true)
+  const [listError, setListError] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -106,35 +108,39 @@ export default function AdminGuestPage() {
   useEffect(() => {
     if (!canManage) return
     let cancelled = false
+    const controller = new AbortController()
     setListLoading(true)
+    setListError('')
     const load = async () => {
+      const { loaded, loadedChoices, count } = await retryRead(async signal => {
       let query = supabase.from('guest_interest_requests')
         .select('id,nickname,applicant_kind,applicant_person_id,status,created_at', { count: 'exact' })
         .order('created_at', { ascending: false })
         .order('id', { ascending: false })
       if (tab === 'pending') query = query.in('status', ['new', 'checking'])
       else if (tab !== 'all') query = query.eq('status', tab)
-      const { data, error: queryError, count } = await query.range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1)
-      if (queryError) throw queryError
+      const { data, error: queryError, count, status } = await query.range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1).abortSignal(signal)
+      if (queryError) throw new ReadFailure('신청 목록을 불러오지 못했어요.', isTransientRead(status, queryError.code))
       const loaded = (data ?? []) as Interest[]
       let loadedChoices: Choice[] = []
       if (loaded.length) {
         const result = await supabase.from('guest_interest_choices')
-          .select('request_id,person_id,response,responded_at,responded_by').in('request_id', loaded.map(req => req.id))
-        if (result.error) throw result.error
+          .select('request_id,person_id,response,responded_at,responded_by').in('request_id', loaded.map(req => req.id)).abortSignal(signal)
+        if (result.error) throw new ReadFailure('신청 응답을 불러오지 못했어요.', isTransientRead(result.status, result.error.code))
         loadedChoices = (result.data ?? []) as Choice[]
       }
+        return { loaded, loadedChoices, count }
+      }, { signal: controller.signal })
       if (cancelled) return
       setTotal(count ?? 0)
       setRequests(prev => page === 0 ? loaded :
         [...prev, ...loaded.filter(req => !prev.some(previous => previous.id === req.id))])
-      setChoices(prev => page === 0 ? loadedChoices : [...prev, ...loadedChoices])
-      setError('')
+      setChoices(prev => page === 0 ? loadedChoices : [...prev.filter(choice => !loaded.some(req => req.id === choice.request_id)), ...loadedChoices])
     }
     void load().catch(err => {
-      if (!cancelled) setError(err instanceof Error ? err.message : '신청 목록을 불러오지 못했어요.')
+      if (!cancelled) setListError(err instanceof Error ? err.message : '신청 목록을 불러오지 못했어요.')
     }).finally(() => { if (!cancelled) setListLoading(false) })
-    return () => { cancelled = true }
+    return () => { cancelled = true; controller.abort() }
   }, [canManage, tab, page, reloadKey])
 
   useEffect(() => {
@@ -493,7 +499,7 @@ export default function AdminGuestPage() {
             </button>
           ))}
         </div>
-        {requests.length === 0 && !listLoading && (
+        {requests.length === 0 && !listLoading && !listError && (
           <p style={{ color: '#a9a3c9', fontSize: 13 }}>이 상태의 신청이 없어요.</p>
         )}
         {requests.map(req => {
@@ -635,14 +641,19 @@ export default function AdminGuestPage() {
         {listLoading && <p role="status" style={{ fontSize: 12, color: '#a9a3c9' }}>
           신청을 불러오는 중...
         </p>}
-        {!listLoading && requests.length < total && (
+        {listError && <div role="alert" style={{ fontSize: 12, color: '#f87171', marginTop: 8 }}>
+          {listError} {requests.length > 0 && '기존 조회 결과를 표시하고 있어요.'}
+          <button type="button" className="btn-outline" disabled={listLoading}
+            onClick={() => setReloadKey(value => value + 1)} style={{ marginLeft: 8, fontSize: 12 }}>다시 시도</button>
+        </div>}
+        {!listLoading && !listError && requests.length < total && (
           <button type="button" className="btn-outline"
             style={{ display: 'block', width: '100%', marginTop: 10 }}
             onClick={() => setPage(current => current + 1)}>
             더 보기 ({requests.length}/{total})
           </button>
         )}
-        {!listLoading && requests.length > 0 && requests.length >= total && (
+        {!listLoading && !listError && requests.length > 0 && requests.length >= total && (
           <p style={{ textAlign: 'center', color: '#a9a3c9', fontSize: 11 }}>
             {requests.length}건 표시 중
           </p>
