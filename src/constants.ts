@@ -37,6 +37,43 @@ export const getRegistrantLabel = (person: Person, registrants: Record<string, R
   return who ? `등록: ${who} (소개자)` : '등록: 소개자'
 }
 
+// Explicit admin attribution takes priority over automatic registration metadata.
+export const normalizeIntroducer = (value: string | null | undefined): string =>
+  (value ?? '').normalize('NFKC').replace(/\s+/g, '').toLocaleLowerCase('ko-KR')
+
+export const getAutomaticIntroducer = (person: Person, registrants: Record<string, Registrant>): string | null => {
+  const registrant = person.registered_by_pass_id ? registrants[person.registered_by_pass_id] : undefined
+  if (!registrant) return null
+  if (registrant.applicant_kind === 'introducer') return registrant.visitor_name?.trim() || null
+  if (registrant.applicant_kind !== 'candidate') return null
+  const referrer = registrant.referrer_name?.trim()
+  if (referrer) return referrer
+  const note = registrant.referrer_note?.trim()
+  return note && normalizeIntroducer(note) !== normalizeIntroducer('운영자 직접') ? note : null
+}
+
+export const getIntroducerName = (person: Person, registrants: Record<string, Registrant>): string | null =>
+  person.introducer_name?.trim() || getAutomaticIntroducer(person, registrants)
+
+export const getIntroducerOptions = (people: Person[], registrants: Record<string, Registrant>): string[] => {
+  const names = new Map<string, string>()
+  for (const person of people) {
+    const name = getIntroducerName(person, registrants)
+    if (name && !names.has(normalizeIntroducer(name))) names.set(normalizeIntroducer(name), name)
+  }
+  return [...names.values()].sort((a, b) => a.localeCompare(b, 'ko'))
+}
+
+// Use one mode at a time: exact name from the list, or a partial name search.
+export const matchesIntroducer = (person: Person, registrants: Record<string, Registrant>,
+  selected: string, query: string, canManage: boolean): boolean => {
+  if (!canManage) return true
+  const name = normalizeIntroducer(getIntroducerName(person, registrants))
+  const exact = normalizeIntroducer(selected)
+  const partial = normalizeIntroducer(query)
+  return exact ? name === exact : !partial || name.includes(partial)
+}
+
 export const getAge = (year: string | null): string =>
   year ? `${new Date().getFullYear() - Number(year) + 1}살` : ''
 

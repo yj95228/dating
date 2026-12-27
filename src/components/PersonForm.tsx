@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useId } from 'react'
 import type { PersonFormState, PersonStatus } from '@/types'
 import { readPersonDraft, writePersonDraft } from '@/lib/personDraft'
 
@@ -8,12 +8,14 @@ interface PersonFormProps {
   lockProfile?: boolean
   onSave: (form: PersonFormState) => Promise<void>
   draftUserId?: string
+  introducerNames?: string[]
+  automaticIntroducer?: string | null
 }
 
 const defaultForm = (): PersonFormState => ({
   name: null, year: null, location: null, job: null, height: null,
   ideal_type: null, note: null, gender: 'male', photos: [],
-  status: '활성', is_direct: true,
+  status: '활성', is_direct: true, introducer_name: null,
 })
 
 const CLOUD_NAME = import.meta.env.VITE_CLOUDINARY_CLOUD_NAME
@@ -87,7 +89,9 @@ const field = (label: string, children: React.ReactNode) => (
   </div>
 )
 
-export default function PersonForm({ initial, onSave, draftUserId, lockProfile = false }: PersonFormProps) {
+export default function PersonForm({ initial, onSave, draftUserId, lockProfile = false,
+  introducerNames = [], automaticIntroducer }: PersonFormProps) {
+  const introducerListId = useId()
   const [form, setForm] = useState<PersonFormState>(() => {
     if (initial) return initial
     if (draftUserId) return readPersonDraft(draftUserId).form ?? defaultForm()
@@ -211,6 +215,21 @@ export default function PersonForm({ initial, onSave, draftUserId, lockProfile =
             </button>
           ))}
         </div>
+      )}
+
+      {field('주선자 (관리자만 볼 수 있어요)',
+        <>
+          <input aria-label="주선자 이름" type="text" value={form.introducer_name ?? ''}
+            list={introducerListId} maxLength={60} className="input-field"
+            placeholder={automaticIntroducer ? '자동 기록: ' + automaticIntroducer : '주선자 이름 입력 또는 선택 (선택 사항)'}
+            onChange={e => set('introducer_name', e.target.value || null)} />
+          <datalist id={introducerListId}>
+            {introducerNames.map(name => <option key={name} value={name} />)}
+          </datalist>
+          <p style={{ fontSize: 11, color: '#a9a3c9', margin: '5px 0 0', lineHeight: 1.6 }}>
+            {automaticIntroducer ? '비워 두면 기존 소개 경로를 사용해요.' : '등록하지 않은 주선자도 이름만 입력할 수 있어요.'} 다른 참여자에게 공개되지 않아요.
+          </p>
+        </>
       )}
 
       {/* 사진 */}

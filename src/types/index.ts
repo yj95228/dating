@@ -20,6 +20,8 @@ export interface Person {
   sort_order: number
   // Pass id of the guest who registered this person; null when the admin did.
   registered_by_pass_id: string | null
+  // Private, optional administrator attribution, never part of a public profile.
+  introducer_name?: string | null
 }
 
 export interface Registrant {
