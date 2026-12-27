@@ -976,6 +976,23 @@ Deno.serve(async request => {
       return response(headers, 200, { registrants })
     }
 
+    // Reset only while the request is open; the RPC clears the exact automatic failure atomically.
+    if (payload.action === 'admin-reset-interest-response') {
+      const requestId = parseUuid(payload.requestId)
+      const personId = parsePersonId(payload.personId)
+      if (!requestId || !personId) return failure(headers, 400, '응답을 확인해 주세요.')
+      const { data, error } = await admin.rpc('reset_guest_interest_response', {
+        p_request_id: requestId, p_person_id: personId,
+      })
+      if (error) return failure(headers, 503, '응답을 취소하지 못했어요. 잠시 후 다시 시도해 주세요.')
+      const result = (data ?? {}) as { changed?: boolean; error?: string }
+      if (result.error || typeof result.changed !== 'boolean') {
+        const [code, message] = respondFailures[result.error ?? ''] ?? [503, '응답을 취소하지 못했어요.']
+        return failure(headers, code, message)
+      }
+      return response(headers, 200, { requestId, personId, response: 'pending', changed: result.changed })
+    }
+
     // Administrator answers for a chosen person (e.g. nobody reachable owns them).
     if (payload.action === 'admin-respond-interest') {
       const requestId = parseUuid(payload.requestId)

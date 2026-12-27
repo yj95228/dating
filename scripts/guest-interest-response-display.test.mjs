@@ -43,3 +43,17 @@ test('server still records who actually answered; received interests do not expo
   assert.match(block, /select\('request_id,person_id,response'\)/)
   assert.doesNotMatch(block, /responded_by/)
 })
+
+test('admin cancellation is offered only for open answered choices and uses the guarded RPC', () => {
+  assert.match(admin, /open && choice.response !== 'pending'/)
+  assert.match(admin, /respondFor\(req.id, choice.person_id, 'pending'\)/)
+  assert.match(admin, /response === 'pending' \? null : 'admin'/)
+  const block = server.slice(server.indexOf("if (payload.action === 'admin-reset-interest-response')"))
+  assert.ok(server.indexOf('const actorId = await verifiedAdmin(request)') < server.indexOf("if (payload.action === 'admin-reset-interest-response')"))
+  assert.match(block, /rpc\('reset_guest_interest_response'/)
+  const sql = read('../supabase/migrations/20261227172231_reset_guest_interest_response.sql')
+  assert.match(sql, /v_status not in \('new','checking'\)/)
+  assert.match(sql, /response='pending', responded_at=null/)
+  assert.match(sql, /result='실패' and note='관심 신청 거절 \(자동 기록\)'/)
+  assert.match(sql, /revoke all on function public.reset_guest_interest_response/)
+})

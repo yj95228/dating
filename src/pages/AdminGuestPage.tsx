@@ -253,9 +253,10 @@ export default function AdminGuestPage() {
       setReloadKey(value => value + 1)
     }
   })
-  const respondFor = (requestId: string, personId: number, response: 'accepted' | 'declined') => run(async () => {
+  const respondFor = (requestId: string, personId: number, response: 'accepted' | 'declined' | 'pending') => run(async () => {
+    if (response === 'pending' && !window.confirm('이 응답을 취소하고 응답 대기로 돌릴까요? 자동 거절 기록만 정리돼요.')) return
     const { data, error: invokeError } = await supabase.functions.invoke(guestFn('guest-share'), {
-      body: { action: 'admin-respond-interest', requestId, personId, response },
+      body: { action: response === 'pending' ? 'admin-reset-interest-response' : 'admin-respond-interest', requestId, personId, response },
     })
     if (invokeError || data?.error) {
       let message = typeof data?.error === 'string' ? data.error : '응답을 저장하지 못했어요.'
@@ -268,10 +269,11 @@ export default function AdminGuestPage() {
     }
     setChoices(prev => prev.map(choice =>
       choice.request_id === requestId && choice.person_id === personId
-        ? { ...choice, response, responded_by: 'admin', responded_at: new Date().toISOString() } : choice))
+        ? { ...choice, response, responded_by: response === 'pending' ? null : 'admin',
+          responded_at: response === 'pending' ? null : new Date().toISOString() } : choice))
     // A decline may have added (or a later accept removed) an automatic '실패' match.
     await refetch()
-    setNotice('운영자 응답으로 저장했어요.')
+    setNotice(response === 'pending' ? '응답을 취소했어요. 다시 응답할 수 있어요.' : '운영자 응답으로 저장했어요.')
   })
   // An accepted interest becomes a '진행중' match when the requester is linked to a
   // person of the opposite gender. A declined one is recorded as '실패' by the server.
@@ -569,6 +571,11 @@ export default function AdminGuestPage() {
                             </button>
                           ))}
                         </div>
+                      )}
+                      {open && choice.response !== 'pending' && (
+                        <button type="button" className="btn-icon" disabled={busy}
+                          onClick={() => void respondFor(req.id, choice.person_id, 'pending')}
+                          style={{ display: 'block', margin: '8px 0 0 auto', fontSize: 12, color: '#c4b5fd' }}>응답 취소</button>
                       )}
                       {open && choice.response === 'accepted' && (() => {
                         const pair = matchPair(req.applicant_person_id, choice.person_id)
