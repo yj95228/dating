@@ -1,21 +1,43 @@
 import { useEffect, useRef, useState } from 'react'
-import type { PointerEvent as ReactPointerEvent } from 'react'
+import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useData } from '@/hooks/useData'
 import Modal from '@/components/Modal'
 import PersonCard from '@/components/PersonCard'
 import PersonForm from '@/components/PersonForm'
 import { clearPersonDraft, readPersonDraft, writePersonDraft } from '@/lib/personDraft'
-import { getRegistrantLabel, sortPeopleForList } from '@/constants'
+import { getRegistrantLabel, sortPeopleForList, getIntroducerName, getAutomaticIntroducer, getIntroducerOptions, matchesIntroducer, normalizeIntroducer } from '@/constants'
 import type { Person, PersonFormState, GenderFilter, PersonStatus } from '@/types'
 
 type StatusFilter = 'all' | 'active' | 'resting' | 'inactive'
+
+const filterRowStyle: CSSProperties = {
+  display: 'grid', gridTemplateColumns: '38px minmax(0, 1fr)', alignItems: 'center', gap: 6,
+}
+const filterLabelStyle: CSSProperties = {
+  fontSize: 12, lineHeight: '16px', color: '#a9a3c9', fontWeight: 600, whiteSpace: 'nowrap',
+}
+const filterControlsStyle: CSSProperties = {
+  display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', minWidth: 0,
+}
+// Use the same dimensions for native fields, filter choices and reset.
+const filterControlStyle: CSSProperties = {
+  boxSizing: 'border-box', height: 32, minHeight: 32, borderRadius: 20,
+  border: '1px solid rgba(255,255,255,0.12)', padding: '0 10px',
+  fontFamily: 'inherit', fontSize: 12, fontWeight: 600, lineHeight: '16px', margin: 0,
+}
+const introducerControlStyle: CSSProperties = {
+  ...filterControlStyle, minWidth: 0, width: '100%', background: 'rgba(255,255,255,0.03)',
+}
 
 export default function PeoplePage({ userId }: { userId: string }) {
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const { people, canManage, viewerGender, registrants, addPerson, updatePerson, updatePersonStatus, deletePerson, reorderPeople } = useData()
   const [showFilter, setShowFilter] = useState(false)
+  // Private names stay in component state instead of appearing in URLs.
+  const [introducerQuery, setIntroducerQuery] = useState('')
+  const [introducerSelected, setIntroducerSelected] = useState('')
   const [sortMode, setSortMode] = useState(false)
   const [sortBusy, setSortBusy] = useState(false)
   const [sortError, setSortError] = useState('')
@@ -49,6 +71,8 @@ export default function PeoplePage({ userId }: { userId: string }) {
   const registeredFilter: 'all' | 'me' | 'others' = registeredParam === 'me' || registeredParam === 'others'
     ? registeredParam : 'all'
 
+  const introducerNames = canManage ? getIntroducerOptions(people, registrants) : []
+  const hasIntroducerFilter = canManage && Boolean(normalizeIntroducer(introducerQuery) || introducerSelected)
   const setFilter = (key: string, value: string | null) => {
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev)
@@ -105,7 +129,8 @@ export default function PeoplePage({ userId }: { userId: string }) {
     .filter((p) => filterG === 'all' || p.gender === filterG)
     .filter((p) => showDirect === null ? true : showDirect === 'true' ? p.is_direct : !p.is_direct)
     .filter((p) => !canManage || registeredFilter === 'all'
-      || (registeredFilter === 'me' ? !p.registered_by_pass_id : Boolean(p.registered_by_pass_id))))
+      || (registeredFilter === 'me' ? !p.registered_by_pass_id : Boolean(p.registered_by_pass_id)))
+    .filter(p => matchesIntroducer(p, registrants, introducerSelected, introducerQuery, canManage)))
 
   // Preview each move locally: don't wait for the database to show the new order.
   // Save the full group in one RPC only when the user releases the handle.
@@ -244,7 +269,7 @@ export default function PeoplePage({ userId }: { userId: string }) {
     : filtered
 
   // 적용된 필터 수 (성별 제외)
-  const activeFilterCount = [statusFilter !== 'all', showDirect !== null, canManage && registeredFilter !== 'all'].filter(Boolean).length
+  const activeFilterCount = [statusFilter !== 'all', showDirect !== null, canManage && registeredFilter !== 'all', hasIntroducerFilter].filter(Boolean).length
 
   const genderBtn = (label: string, value: GenderFilter, activeColor: { border: string; bg: string; color: string }) => (
     <button key={value} onClick={() => setFilter('gender', value)}
@@ -260,9 +285,10 @@ export default function PeoplePage({ userId }: { userId: string }) {
   )
 
   const filterChip = (label: string, active: boolean, onClick: () => void, activeColor = { border: '#a78bfa', bg: 'rgba(167,139,250,0.2)', color: '#c4b5fd' }) => (
-    <button onClick={onClick} style={{
-      padding: '7px 14px', borderRadius: 20, border: '1px solid', fontSize: 12,
-      fontWeight: 600, cursor: 'pointer', transition: 'all 0.15s', fontFamily: 'inherit',
+    <button type="button" aria-pressed={active} onClick={onClick} style={{
+      ...filterControlStyle, flex: '0 0 auto', minWidth: 46, whiteSpace: 'nowrap',
+      display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+      cursor: 'pointer', transition: 'all 0.15s',
       borderColor: active ? activeColor.border : 'rgba(255,255,255,0.12)',
       background: active ? activeColor.bg : 'rgba(255,255,255,0.03)',
       color: active ? activeColor.color : 'rgba(255,255,255,0.4)',
@@ -299,23 +325,22 @@ export default function PeoplePage({ userId }: { userId: string }) {
       {showFilter && (
         <div style={{
           background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.08)',
-          borderRadius: 14, padding: '14px 14px', marginBottom: 12,
+          borderRadius: 14, padding: '9px 10px', marginBottom: 10,
+          display: 'grid', gap: 7,
         }}>
-          {/* 관계 */}
-          <div style={{ marginBottom: 12 }}>
-            <div style={{ fontSize: 11, color: 'rgba(255,255,255,0.3)', fontWeight: 700, marginBottom: 8, textTransform: 'uppercase', letterSpacing: '0.08em' }}>관계</div>
-            <div style={{ display: 'flex', gap: 6 }}>
+          <div style={filterRowStyle}>
+            <div style={filterLabelStyle}>관계</div>
+            <div style={filterControlsStyle} role="group" aria-label="관계 필터">
               {filterChip('전체', showDirect === null, () => setFilter('direct', null))}
               {filterChip('직접 아는 사이', showDirect === 'true', () => setFilter('direct', showDirect === 'true' ? null : 'true'))}
               {filterChip('건너건너', showDirect === 'false', () => setFilter('direct', showDirect === 'false' ? null : 'false'))}
             </div>
           </div>
 
-          {/* 등록자 */}
           {canManage && (
-            <div style={{ marginBottom: 12 }}>
-              <div style={{ fontSize: 11, color: 'rgba(255,255,255,0.3)', fontWeight: 700, marginBottom: 8, textTransform: 'uppercase', letterSpacing: '0.08em' }}>등록자</div>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <div style={filterRowStyle}>
+              <div style={filterLabelStyle}>등록자</div>
+              <div style={filterControlsStyle} role="group" aria-label="등록자 필터">
                 {filterChip('전체', registeredFilter === 'all', () => setFilter('registered', null))}
                 {filterChip('내가 등록', registeredFilter === 'me', () => setFilter('registered', 'me'))}
                 {filterChip('다른 사람이 등록', registeredFilter === 'others', () => setFilter('registered', 'others'))}
@@ -323,17 +348,43 @@ export default function PeoplePage({ userId }: { userId: string }) {
             </div>
           )}
 
-          {/* 상태 */}
-          <div>
-            <div style={{ fontSize: 11, color: 'rgba(255,255,255,0.3)', fontWeight: 700, marginBottom: 8, textTransform: 'uppercase', letterSpacing: '0.08em' }}>상태</div>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          {canManage && (
+            <div style={filterRowStyle}>
+              <div style={filterLabelStyle}>주선자</div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr) 32px', gap: 5, alignItems: 'center', minWidth: 0, width: '100%', maxWidth: 300, justifySelf: 'start' }}>
+                <select aria-label="주선자 선택" value={introducerSelected} className="input-field"
+                  onChange={e => { setIntroducerSelected(e.target.value); setIntroducerQuery('') }}
+                  style={introducerControlStyle}>
+                  <option value="">전체</option>
+                  {introducerSelected && !introducerNames.includes(introducerSelected) &&
+                    <option value={introducerSelected}>{introducerSelected}</option>}
+                  {introducerNames.map(name => <option key={name} value={name}>{name}</option>)}
+                </select>
+                <input aria-label="주선자 이름 검색" placeholder="이름 검색" value={introducerQuery}
+                  className="input-field" type="search" maxLength={60}
+                  onChange={e => { setIntroducerQuery(e.target.value); setIntroducerSelected('') }}
+                  style={{ ...introducerControlStyle, appearance: 'none', WebkitAppearance: 'none' }} />
+                <button type="button" aria-label="주선자 필터 초기화" title="주선자 필터 초기화"
+                  disabled={!hasIntroducerFilter}
+                  onClick={() => { setIntroducerSelected(''); setIntroducerQuery('') }}
+                  style={{ ...filterControlStyle, padding: 0, width: 32,
+                    display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                    background: 'rgba(255,255,255,0.03)', color: '#c4b5fd', fontSize: 16,
+                    cursor: hasIntroducerFilter ? 'pointer' : 'default', opacity: hasIntroducerFilter ? 1 : 0.35 }}>↺</button>
+              </div>
+            </div>
+          )}
+
+          <div style={filterRowStyle}>
+            <div style={filterLabelStyle}>상태</div>
+            <div style={filterControlsStyle} role="group" aria-label="상태 필터">
               {filterChip('전체', statusFilter === 'all', () => setStatusFilter('all'),
                 { border: '#a78bfa', bg: 'rgba(167,139,250,0.2)', color: '#c4b5fd' })}
               {filterChip('💚 활성', statusFilter === 'active', () => setStatusFilter('active'),
                 { border: '#34d399', bg: 'rgba(52,211,153,0.15)', color: '#6ee7b7' })}
               {filterChip('💛 휴식중', statusFilter === 'resting', () => setStatusFilter('resting'),
                 { border: '#fbbf24', bg: 'rgba(251,191,36,0.15)', color: '#fde68a' })}
-              {filterChip(`🩶 비활성`, showInactive, () => setStatusFilter('inactive'),
+              {filterChip('🩶 비활성', showInactive, () => setStatusFilter('inactive'),
                 { border: 'rgba(255,255,255,0.3)', bg: 'rgba(255,255,255,0.08)', color: 'rgba(255,255,255,0.6)' })}
             </div>
           </div>
@@ -368,7 +419,7 @@ export default function PeoplePage({ userId }: { userId: string }) {
       {filtered.length === 0 ? (
         <div style={{ textAlign: 'center', padding: '64px 0', color: 'rgba(255,255,255,0.25)' }}>
           <div style={{ fontSize: 40, marginBottom: 12 }}>👤</div>
-          {showInactive ? '비활성 인물이 없어요' : '등록된 인물이 없어요'}
+          {hasIntroducerFilter ? '조건에 맞는 인물이 없어요' : showInactive ? '비활성 인물이 없어요' : '등록된 인물이 없어요'}
         </div>
       ) : (
         displayedPeople.map((p, index) => {
@@ -377,6 +428,7 @@ export default function PeoplePage({ userId }: { userId: string }) {
               people={people}
               canManage={canManage}
               registrantLabel={getRegistrantLabel(p, registrants)}
+              introducerName={canManage ? getIntroducerName(p, registrants) : null}
               onEdit={openEdit}
               onStatusChange={handleStatusChange}
               onDelete={(id) => deletePerson(id)}
@@ -430,7 +482,10 @@ export default function PeoplePage({ userId }: { userId: string }) {
         <Modal title={formState.person ? '인물 수정' : '인물 추가'} onClose={closeForm}
           initialScrollTop={formState.person ? 0 : readPersonDraft(userId).scrollTop}
           onScrollPositionChange={formState.person ? undefined : (scrollTop) => { writePersonDraft(userId, { scrollTop }) }}>
-          <PersonForm initial={formState.person} lockProfile={Boolean(formState.person?.registered_by_pass_id)} draftUserId={formState.person ? undefined : userId} onSave={handleSave} />
+          <PersonForm initial={formState.person} lockProfile={Boolean(formState.person?.registered_by_pass_id)}
+            introducerNames={introducerNames}
+            automaticIntroducer={formState.person ? getAutomaticIntroducer(formState.person, registrants) : null}
+            draftUserId={formState.person ? undefined : userId} onSave={handleSave} />
         </Modal>
       )}
     </>

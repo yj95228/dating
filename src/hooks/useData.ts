@@ -10,6 +10,7 @@ function normalizePeople(people: Person[], canManage: boolean): Person[] {
     ...person,
     name: canManage && 'name' in person ? person.name : null,
     photos: canManage && 'photos' in person && Array.isArray(person.photos) ? person.photos : [],
+    introducer_name: canManage ? person.introducer_name ?? null : null,
   }))
 }
 
@@ -175,17 +176,21 @@ function useDataInternal(role: UserRole, viewerGender: Gender | null, initialDat
 
   const addPerson = async (data: PersonInsert) => {
     if (!canManage) throw new Error('Permission denied')
-    const { error } = await supabase.from('people').insert(data)
+    const { error } = await supabase.from('people').insert({
+      ...data, ...(data.introducer_name !== undefined ? { introducer_name: data.introducer_name?.trim() || null } : {}),
+    })
     if (error) throw error
     await fetchAll(false)
   }
 
   const updatePerson = async (id: number, data: PersonInsert) => {
     if (!canManage) throw new Error('Permission denied')
-    const { photos, gender, name, year, location, job, height, ideal_type, note, status, is_direct } = data
+    const { photos, gender, name, year, location, job, height, ideal_type, note, status, is_direct, introducer_name } = data
     const groupChanged = people.some(p => p.id === id && Boolean(p.is_direct) !== Boolean(is_direct))
     const changes = { photos, gender, name, year, location, job, height, ideal_type,
-      note, status, is_direct, ...(groupChanged ? { sort_order: 2147483647 } : {}) }
+      note, status, is_direct,
+      ...(introducer_name !== undefined ? { introducer_name: introducer_name?.trim() || null } : {}),
+      ...(groupChanged ? { sort_order: 2147483647 } : {}) }
     const { error } = await supabase.from('people')
       .update(changes)
       .eq('id', id)

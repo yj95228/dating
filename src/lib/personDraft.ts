@@ -20,7 +20,8 @@ function readForm(value: unknown): PersonFormState | null {
     if (form[field] !== null && typeof form[field] !== 'string') return null
   }
   if (form.height !== null && typeof form.height !== 'number' && typeof form.height !== 'string') return null
-  return form as unknown as PersonFormState
+  if (form.introducer_name !== undefined && form.introducer_name !== null && typeof form.introducer_name !== 'string') return null
+  return { ...form, introducer_name: form.introducer_name ?? null } as unknown as PersonFormState
 }
 
 export function readPersonDraft(userId: string): PersonDraft {

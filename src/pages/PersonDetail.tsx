@@ -8,7 +8,7 @@ import Lightbox from '@/components/Lightbox'
 import Avatar from '@/components/Avatar'
 import GuestConsentAdmin from '@/components/GuestConsentAdmin'
 import { S } from '@/styles'
-import { getAge, getPersonDisplayName, getRegistrantLabel, getPersonProfileTitle, RESULT_COLORS, RESULT_EMOJI } from '@/constants'
+import { getAge, getPersonDisplayName, getRegistrantLabel, getPersonProfileTitle, getIntroducerName, getAutomaticIntroducer, getIntroducerOptions, RESULT_COLORS, RESULT_EMOJI } from '@/constants'
 import type { PersonFormState, PersonStatus } from '@/types'
 
 const STATUS_BADGE: Record<string, { color: string; bg: string; border: string }> = {
@@ -47,6 +47,7 @@ export default function PersonDetail() {
   const sb = STATUS_BADGE[status]
   const displayName = canManage ? getPersonDisplayName(person, people) : getPersonProfileTitle(person)
   const registrantLabel = getRegistrantLabel(person, registrants)
+  const introducerName = canManage ? getIntroducerName(person, registrants) : null
   const relatedMatches = matches.filter((m) => m.male_id === person.id || m.female_id === person.id)
   const metaParts = [
     person.year && `${person.year}년생 (${getAge(person.year)})`,
@@ -207,6 +208,9 @@ export default function PersonDetail() {
             {badge(`${STATUS_EMOJI[status]} ${status}`, sb.color, sb.bg, sb.border)}
             {!person.is_direct && badge('🤝 건너건너', '#c4b5fd', 'rgba(167,139,250,0.2)', '#a78bfa')}
           </div>
+          {canManage && introducerName && registrantLabel !== '등록: ' + introducerName + ' (소개자)' && (
+            <div style={{ fontSize: 12, color: '#c4b5fd', marginTop: 8 }}>주선: {introducerName}</div>
+          )}
           {canManage && registrantLabel && (
             <div style={{ fontSize: 12, color: '#fbcfe8', marginTop: 8 }}>{registrantLabel}</div>
           )}
@@ -284,7 +288,9 @@ export default function PersonDetail() {
 
       {showEdit && (
         <Modal title="인물 수정" onClose={() => setShowEdit(false)}>
-          <PersonForm initial={person} lockProfile={Boolean(person.registered_by_pass_id)} onSave={handleSave} />
+          <PersonForm initial={person} lockProfile={Boolean(person.registered_by_pass_id)}
+            introducerNames={getIntroducerOptions(people, registrants)}
+            automaticIntroducer={getAutomaticIntroducer(person, registrants)} onSave={handleSave} />
         </Modal>
       )}
 
