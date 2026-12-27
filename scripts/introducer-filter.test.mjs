@@ -52,7 +52,7 @@ test('admin UI stores the private field independently of profile note and public
   const data = read('../src/hooks/useData.ts')
   const migration = read('../supabase/migrations/20261227144331_people_private_introducer_name.sql')
   assert.match(page, /\{canManage && \([^]*?aria-label="주선자 이름 검색"/)
-  assert.match(page, /matchesIntroducer\(p, registrants, introducerSelected, introducerQuery, canManage\)/)
+  assert.match(page, /matchesIntroducer\(p, registrants, introducerSelected, introducerQuery, canManage && filtersEnabled\)/)
   assert.match(form, /set\('introducer_name', e.target.value \|\| null\)/)
   assert.match(data, /introducer_name: canManage \? person.introducer_name \?\? null : null/)
   assert.match(data, /introducer_name: introducer_name\?\.trim\(\) \|\| null/)
@@ -67,7 +67,7 @@ test('admin UI stores the private field independently of profile note and public
 
 test('compact filter panel keeps labels with controls and both introducer inputs in one grid', () => {
   const page = read('../src/pages/PeoplePage.tsx')
-  const panel = page.slice(page.indexOf('{/* 필터 패널 */}'), page.indexOf('aria-pressed={sortMode}'))
+  const panel = page.slice(page.indexOf('{/* 필터 패널 */}'), page.indexOf('{/* 상세 조건:'))
   assert.equal((panel.match(/style=\{filterRowStyle\}/g) ?? []).length, 4)
   assert.match(panel, /gridTemplateColumns: 'minmax\(0, 1fr\) minmax\(0, 1fr\) 32px'[^]*?aria-label="주선자 선택"[^]*?aria-label="주선자 이름 검색"[^]*?aria-label="주선자 필터 초기화"/)
   assert.match(page, /flexWrap: 'wrap', minWidth: 0/)

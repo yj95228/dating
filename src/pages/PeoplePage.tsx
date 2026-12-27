@@ -8,6 +8,7 @@ import PersonForm from '@/components/PersonForm'
 import { clearPersonDraft, readPersonDraft, writePersonDraft } from '@/lib/personDraft'
 import { getRegistrantLabel, sortPeopleForList, getIntroducerName, getAutomaticIntroducer, getIntroducerOptions, matchesIntroducer, normalizeIntroducer } from '@/constants'
 import type { Person, PersonFormState, GenderFilter, PersonStatus } from '@/types'
+import { compilePeopleDetailFilters, emptyPeopleDetailFilters, getAvailableRegions, type PeopleDetailFilters } from '@/lib/peopleDetailFilters'
 
 type StatusFilter = 'all' | 'active' | 'resting' | 'inactive'
 
@@ -29,6 +30,10 @@ const filterControlStyle: CSSProperties = {
 const introducerControlStyle: CSSProperties = {
   ...filterControlStyle, minWidth: 0, width: '100%', background: 'rgba(255,255,255,0.03)',
 }
+const appliedChipStyle: CSSProperties = {
+  ...filterControlStyle, flex: '0 0 auto', maxWidth: 180, display: 'inline-flex',
+  alignItems: 'center', gap: 5, background: 'rgba(167,139,250,0.1)', color: '#c4b5fd', cursor: 'pointer',
+}
 
 export default function PeoplePage({ userId }: { userId: string }) {
   const navigate = useNavigate()
@@ -38,6 +43,9 @@ export default function PeoplePage({ userId }: { userId: string }) {
   // Private names stay in component state instead of appearing in URLs.
   const [introducerQuery, setIntroducerQuery] = useState('')
   const [introducerSelected, setIntroducerSelected] = useState('')
+  const [detailFilters, setDetailFilters] = useState(emptyPeopleDetailFilters)
+  const setDetail = <K extends keyof PeopleDetailFilters>(key: K, value: PeopleDetailFilters[K]) =>
+    setDetailFilters(prev => ({ ...prev, [key]: value }))
   const [sortMode, setSortMode] = useState(false)
   const [sortBusy, setSortBusy] = useState(false)
   const [sortError, setSortError] = useState('')
@@ -71,8 +79,13 @@ export default function PeoplePage({ userId }: { userId: string }) {
   const registeredFilter: 'all' | 'me' | 'others' = registeredParam === 'me' || registeredParam === 'others'
     ? registeredParam : 'all'
 
-  const introducerNames = canManage ? getIntroducerOptions(people, registrants) : []
-  const hasIntroducerFilter = canManage && Boolean(normalizeIntroducer(introducerQuery) || introducerSelected)
+  // Matchmaking filters apply only to active candidates; status browsing stays available.
+  const filtersEnabled = statusFilter === 'active'
+  const activePeople = people.filter(p => p.status === '활성')
+  const details = compilePeopleDetailFilters(detailFilters, canManage && filtersEnabled)
+  const regionOptions = canManage ? getAvailableRegions(activePeople) : []
+  const introducerNames = canManage ? getIntroducerOptions(activePeople, registrants) : []
+  const hasIntroducerFilter = canManage && filtersEnabled && Boolean(normalizeIntroducer(introducerQuery) || introducerSelected)
   const setFilter = (key: string, value: string | null) => {
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev)
@@ -127,10 +140,11 @@ export default function PeoplePage({ userId }: { userId: string }) {
 
   const filtered = sortPeopleForList(base
     .filter((p) => filterG === 'all' || p.gender === filterG)
-    .filter((p) => showDirect === null ? true : showDirect === 'true' ? p.is_direct : !p.is_direct)
-    .filter((p) => !canManage || registeredFilter === 'all'
+    .filter((p) => !filtersEnabled || showDirect === null || (showDirect === 'true' ? p.is_direct : !p.is_direct))
+    .filter((p) => !filtersEnabled || !canManage || registeredFilter === 'all'
       || (registeredFilter === 'me' ? !p.registered_by_pass_id : Boolean(p.registered_by_pass_id)))
-    .filter(p => matchesIntroducer(p, registrants, introducerSelected, introducerQuery, canManage)))
+    .filter(p => matchesIntroducer(p, registrants, introducerSelected, introducerQuery, canManage && filtersEnabled))
+    .filter(details.matches))
 
   // Preview each move locally: don't wait for the database to show the new order.
   // Save the full group in one RPC only when the user releases the handle.
@@ -268,16 +282,50 @@ export default function PeoplePage({ userId }: { userId: string }) {
     })
     : filtered
 
-  // 적용된 필터 수 (성별 제외)
-  const activeFilterCount = [statusFilter !== 'all', showDirect !== null, canManage && registeredFilter !== 'all', hasIntroducerFilter].filter(Boolean).length
+  // Default status is active, so it is not an extra applied condition.
+  const resetFilters = () => {
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev)
+      for (const key of ['direct', 'registered', 'status', 'inactive']) next.delete(key)
+      return next
+    }, { replace: true })
+    setIntroducerSelected('')
+    setIntroducerQuery('')
+    setDetailFilters(emptyPeopleDetailFilters())
+  }
+  const activeFilters: { key: string; label: string; clear: () => void }[] = []
+  if (filtersEnabled && showDirect !== null) activeFilters.push({ key: 'direct', label: showDirect === 'true' ? '직접 아는 사이' : '건너건너', clear: () => setFilter('direct', null) })
+  if (filtersEnabled && canManage && registeredFilter !== 'all') activeFilters.push({ key: 'registered', label: registeredFilter === 'me' ? '내가 등록' : '다른 사람이 등록', clear: () => setFilter('registered', null) })
+  if (statusFilter !== 'active') activeFilters.push({ key: 'status', label: statusFilter === 'all' ? '상태 전체' : statusFilter === 'resting' ? '휴식중' : '비활성', clear: () => setStatusFilter('active') })
+  if (hasIntroducerFilter) activeFilters.push({ key: 'introducer', label: introducerSelected || introducerQuery.trim(), clear: () => { setIntroducerSelected(''); setIntroducerQuery('') } })
+  const rangeLabel = (min: string, max: string, unit: string) =>
+    min && max ? min + '~' + max + unit : min ? min + unit + ' 이상' : max ? max + unit + ' 이하' : ''
+  if (canManage && filtersEnabled) {
+    const year = rangeLabel(detailFilters.minYear, detailFilters.maxYear, '년생')
+    if (year) activeFilters.push({ key: 'year', label: year, clear: () => setDetailFilters(prev => ({ ...prev, minYear: '', maxYear: '' })) })
+    const height = rangeLabel(detailFilters.minHeight, detailFilters.maxHeight, 'cm')
+    if (height || !detailFilters.includeUnknownHeight) activeFilters.push({
+      key: 'height', label: [height, !detailFilters.includeUnknownHeight ? '미입력 제외' : ''].filter(Boolean).join(' · '),
+      clear: () => setDetailFilters(prev => ({ ...prev, minHeight: '', maxHeight: '', includeUnknownHeight: true })),
+    })
+    const region = [detailFilters.regions.join('·'), detailFilters.location.trim()].filter(Boolean).join(' / ')
+    if (region) activeFilters.push({ key: 'region', label: region, clear: () => setDetailFilters(prev => ({ ...prev, regions: [], location: '' })) })
+  }
+  const activeFilterCount = activeFilters.length
+  const chipContent = (label: string) => (
+    <>
+      <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
+      <span aria-hidden="true" style={{ flexShrink: 0, fontSize: 14 }}>×</span>
+    </>
+  )
 
   const genderBtn = (label: string, value: GenderFilter, activeColor: { border: string; bg: string; color: string }) => (
-    <button key={value} onClick={() => setFilter('gender', value)}
+    <button type="button" key={value} aria-pressed={filterG === value} onClick={() => setFilter('gender', value)}
       style={{
-        padding: '8px 14px', borderRadius: 10, border: '1px solid', fontSize: 13,
-        fontWeight: 600, cursor: 'pointer', transition: 'all 0.15s', fontFamily: 'inherit',
-        borderColor: filterG === value ? activeColor.border : 'rgba(255,255,255,0.1)',
-        background: filterG === value ? activeColor.bg : 'transparent',
+        ...filterControlStyle, flex: '0 0 auto', minWidth: 42, padding: '0 8px', whiteSpace: 'nowrap',
+        cursor: 'pointer', transition: 'all 0.15s',
+        borderColor: filterG === value ? activeColor.border : 'rgba(255,255,255,0.12)',
+        background: filterG === value ? activeColor.bg : 'rgba(255,255,255,0.03)',
         color: filterG === value ? activeColor.color : 'rgba(255,255,255,0.4)',
       }}>
       {label}
@@ -299,35 +347,48 @@ export default function PeoplePage({ userId }: { userId: string }) {
 
   return (
     <>
-      {/* 상단 바 */}
-      <div style={{ display: 'flex', gap: 6, marginBottom: 10, alignItems: 'center' }}>
-        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+      {/* 상단 바: 적용 조건은 필터 옆부터 표시하고 공간 부족 시 자연스럽게 줄바꿈 */}
+      <div style={{ display: 'flex', gap: 5, marginBottom: 10, alignItems: 'flex-start', minWidth: 0 }}>
+        <div role="group" aria-label="성별 및 적용 필터"
+          style={{ display: 'flex', gap: 5, alignItems: 'center', flex: '1 1 auto', minWidth: 0, flexWrap: 'wrap', padding: '2px 0' }}>
           {genderBtn('전체', 'all', { border: 'rgba(168,85,247,0.5)', bg: 'rgba(168,85,247,0.2)', color: '#d8b4fe' })}
           {genderBtn('남자', 'male', { border: '#818cf8', bg: 'rgba(129,140,248,0.2)', color: '#c7d2fe' })}
           {genderBtn('여자', 'female', { border: '#f472b6', bg: 'rgba(244,114,182,0.2)', color: '#fbcfe8' })}
+          <button type="button" aria-expanded={showFilter} aria-controls="people-filter-panel"
+            title={activeFilters.map(filter => filter.label).join(', ') || '필터'}
+            onClick={() => setShowFilter(v => !v)}
+            style={{
+              ...filterControlStyle, flex: '0 0 auto', padding: '0 8px', whiteSpace: 'nowrap',
+              cursor: 'pointer', transition: 'all 0.15s',
+              borderColor: showFilter || activeFilterCount > 0 ? '#a78bfa' : 'rgba(255,255,255,0.12)',
+              background: showFilter || activeFilterCount > 0 ? 'rgba(167,139,250,0.2)' : 'rgba(255,255,255,0.03)',
+              color: showFilter || activeFilterCount > 0 ? '#c4b5fd' : 'rgba(255,255,255,0.4)',
+            }}>
+            필터{activeFilterCount ? ' ' + activeFilterCount : ''} {showFilter ? '▲' : '▼'}
+          </button>
+          {activeFilters.length > 0 && (
+            <div role="group" aria-label="적용 조건" style={{ display: 'flex', gap: 5, flexWrap: 'wrap',
+              flex: '0 1 auto', width: 'max-content', maxWidth: '100%', minWidth: 0 }}>
+              {activeFilters.map(({ key, label, clear }) => (
+                <button key={key} type="button" aria-label={label + ' 필터 해제'} title={label + ' 필터 해제'}
+                  onClick={clear} style={appliedChipStyle}>{chipContent(label)}</button>
+              ))}
+            </div>
+          )}
         </div>
-
-        <button onClick={() => setShowFilter(!showFilter)}
-          style={{
-            flexShrink: 0,
-            padding: '8px 12px', borderRadius: 10, border: '1px solid', fontSize: 13,
-            fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', transition: 'all 0.15s',
-            borderColor: activeFilterCount > 0 ? '#a78bfa' : 'rgba(255,255,255,0.1)',
-            background: activeFilterCount > 0 ? 'rgba(167,139,250,0.2)' : 'transparent',
-            color: activeFilterCount > 0 ? '#c4b5fd' : 'rgba(255,255,255,0.4)',
-          }}>
-          필터 {showFilter ? '▲' : '▼'}
-        </button>
-
-        <button onClick={openAdd} className="btn-outline" style={{ display: canManage ? undefined : 'none', marginLeft: 'auto', flexShrink: 0 }}>+ 인물 추가</button>
+        <button onClick={openAdd} className="btn-outline"
+          style={{ display: canManage ? undefined : 'none', marginLeft: 'auto', marginTop: 2, flexShrink: 0, height: 32,
+            padding: '0 8px', fontSize: 12, whiteSpace: 'nowrap' }}>+ 인물 추가</button>
       </div>
       {/* 필터 패널 */}
       {showFilter && (
-        <div style={{
+        <div id="people-filter-panel" style={{
           background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.08)',
           borderRadius: 14, padding: '9px 10px', marginBottom: 10,
           display: 'grid', gap: 7,
         }}>
+          {filtersEnabled && (
+            <>
           <div style={filterRowStyle}>
             <div style={filterLabelStyle}>관계</div>
             <div style={filterControlsStyle} role="group" aria-label="관계 필터">
@@ -375,6 +436,8 @@ export default function PeoplePage({ userId }: { userId: string }) {
             </div>
           )}
 
+            </>
+          )}
           <div style={filterRowStyle}>
             <div style={filterLabelStyle}>상태</div>
             <div style={filterControlsStyle} role="group" aria-label="상태 필터">
@@ -388,6 +451,87 @@ export default function PeoplePage({ userId }: { userId: string }) {
                 { border: 'rgba(255,255,255,0.3)', bg: 'rgba(255,255,255,0.08)', color: 'rgba(255,255,255,0.6)' })}
             </div>
           </div>
+          {/* 상세 조건: 기본 필터와 한 번에 펼칩니다. */}
+          {canManage && filtersEnabled && (
+            <>
+                  {([
+                    { label: '출생년도', min: 'minYear', max: 'maxYear', unit: '년', limit: new Date().getFullYear(), step: 1 },
+                    { label: '키', min: 'minHeight', max: 'maxHeight', unit: 'cm', limit: 300, step: 0.1 },
+                  ] as const).map(({ label, min, max, unit, limit, step }) => (
+                    <div key={min} style={filterRowStyle}>
+                      <span style={{ ...filterLabelStyle, fontSize: label === '출생년도' ? 10 : 12 }} title={label === '출생년도' ? '1995 또는 95처럼 입력' : '센티미터'}>{label}</span>
+                      <div style={{ display: 'grid', gridTemplateColumns: min === 'minHeight' ? 'minmax(0, 1fr) auto minmax(0, 1fr) auto' : 'minmax(0, 1fr) auto minmax(0, 1fr)', gap: 5, alignItems: 'center',
+                        width: '100%', maxWidth: 300, minWidth: 0, justifySelf: 'start' }}>
+                        {([min, max] as const).map((key, index) => (
+                          <div key={key} style={{ display: 'contents' }}>
+                            {index === 1 && <span aria-hidden="true" style={{ color: '#a9a3c9', fontSize: 12 }}>~</span>}
+                            <input type={min === 'minYear' ? 'text' : 'number'} inputMode={step === 1 ? 'numeric' : 'decimal'}
+                              min={min === 'minYear' ? undefined : 1} max={min === 'minYear' ? undefined : limit} step={step}
+                              maxLength={min === 'minYear' ? 4 : undefined}
+                              aria-label={(index === 0 ? '최소 ' : '최대 ') + label + ' (' + unit + ')'}
+                              placeholder={min === 'minYear' ? (index === 0 ? '예: 95' : '예: 00') : (index === 0 ? '최소 ' : '최대 ') + unit}
+                              className="input-field" style={introducerControlStyle}
+                              value={detailFilters[key]} onChange={e => setDetail(key, e.target.value)} />
+                          </div>
+                        ))}
+                        {min === 'minHeight' && (
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 11,
+                            color: '#a9a3c9', whiteSpace: 'nowrap', cursor: 'pointer' }}>
+                            <input type="checkbox" aria-label="키 미입력 포함" checked={detailFilters.includeUnknownHeight}
+                              onChange={e => setDetail('includeUnknownHeight', e.target.checked)}
+                              style={{ accentColor: '#a78bfa', margin: 0 }} />
+                            미입력 포함
+                          </label>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                  <div style={filterRowStyle}>
+                    <span style={filterLabelStyle}>지역</span>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 5,
+                      width: '100%', maxWidth: 300, minWidth: 0, justifySelf: 'start' }}>
+                      <div style={{ position: 'relative', minWidth: 0 }}>
+                        <details>
+                          <summary aria-label="지역 여러 개 선택" style={{ ...introducerControlStyle, display: 'flex',
+                            alignItems: 'center', justifyContent: 'space-between', gap: 4, cursor: 'pointer', listStyle: 'none' }}>
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {detailFilters.regions.length === 0 ? '전체' : detailFilters.regions.length === 1 ? detailFilters.regions[0] : detailFilters.regions.length + '개 선택'}
+                            </span>
+                            <span aria-hidden="true">▾</span>
+                          </summary>
+                          <div role="group" aria-label="지역 복수 선택" style={{ position: 'absolute', zIndex: 5, top: 'calc(100% + 4px)',
+                            left: 0, minWidth: '100%', width: 'max-content', maxWidth: 'min(220px, 70vw)', maxHeight: 220, overflowY: 'auto',
+                            background: '#201b35', border: '1px solid rgba(167,139,250,0.35)', borderRadius: 12, padding: 6,
+                            boxShadow: '0 6px 20px rgba(0,0,0,0.25)' }}>
+                            <label style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '6px 8px', fontSize: 12, cursor: 'pointer' }}>
+                              <input type="checkbox" checked={detailFilters.regions.length === 0}
+                                onChange={() => setDetail('regions', [])} style={{ accentColor: '#a78bfa', margin: 0 }} /> 전체
+                            </label>
+                            {Array.from(new Set([...regionOptions, ...detailFilters.regions])).map(option => (
+                              <label key={option} style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '6px 8px', fontSize: 12, cursor: 'pointer' }}>
+                                <input type="checkbox" checked={detailFilters.regions.includes(option)}
+                                  onChange={e => setDetailFilters(prev => ({ ...prev, regions: e.target.checked
+                                    ? [...prev.regions, option] : prev.regions.filter(region => region !== option) }))}
+                                  style={{ accentColor: '#a78bfa', margin: 0 }} /> {option}
+                              </label>
+                            ))}
+                          </div>
+                        </details>
+                      </div>
+                      <input type="search" aria-label="지역 검색" placeholder="상세 지역 검색" maxLength={80}
+                        className="input-field" style={{ ...introducerControlStyle, appearance: 'none', WebkitAppearance: 'none' }}
+                        value={detailFilters.location} onChange={e => setDetail('location', e.target.value)} />
+                    </div>
+                  </div>
+              {details.error && <p role="alert" style={{ color: '#fca5a5', fontSize: 12, margin: 0 }}>{details.error}</p>}
+            </>
+          )}
+          {activeFilterCount > 0 && (
+            <div style={{ ...filterControlsStyle, justifyContent: 'flex-end' }}>
+              <button type="button" onClick={resetFilters} style={{ ...filterControlStyle, background: 'transparent',
+                color: '#c4b5fd', cursor: 'pointer' }}>초기화</button>
+            </div>
+          )}
         </div>
       )}
 
@@ -419,7 +563,7 @@ export default function PeoplePage({ userId }: { userId: string }) {
       {filtered.length === 0 ? (
         <div style={{ textAlign: 'center', padding: '64px 0', color: 'rgba(255,255,255,0.25)' }}>
           <div style={{ fontSize: 40, marginBottom: 12 }}>👤</div>
-          {hasIntroducerFilter ? '조건에 맞는 인물이 없어요' : showInactive ? '비활성 인물이 없어요' : '등록된 인물이 없어요'}
+          {details.error || (hasIntroducerFilter || details.activeCount > 0 ? '조건에 맞는 인물이 없어요' : showInactive ? '비활성 인물이 없어요' : '등록된 인물이 없어요')}
         </div>
       ) : (
         displayedPeople.map((p, index) => {
