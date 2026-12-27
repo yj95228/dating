@@ -8,6 +8,7 @@ import PersonForm from '@/components/PersonForm'
 import { clearPersonDraft, readPersonDraft, writePersonDraft } from '@/lib/personDraft'
 import { getRegistrantLabel, sortPeopleForList, getIntroducerName, getAutomaticIntroducer, getIntroducerOptions, matchesIntroducer, normalizeIntroducer } from '@/constants'
 import type { Person, PersonFormState, GenderFilter, PersonStatus } from '@/types'
+import { compilePeopleDetailFilters, emptyPeopleDetailFilters, type PeopleDetailFilters } from '@/lib/peopleDetailFilters'
 
 type StatusFilter = 'all' | 'active' | 'resting' | 'inactive'
 
@@ -38,6 +39,11 @@ export default function PeoplePage({ userId }: { userId: string }) {
   // Private names stay in component state instead of appearing in URLs.
   const [introducerQuery, setIntroducerQuery] = useState('')
   const [introducerSelected, setIntroducerSelected] = useState('')
+  const [showDetails, setShowDetails] = useState(false)
+  const [detailFilters, setDetailFilters] = useState(emptyPeopleDetailFilters)
+  const details = compilePeopleDetailFilters(detailFilters, canManage)
+  const setDetail = (key: keyof PeopleDetailFilters, value: string) =>
+    setDetailFilters(prev => ({ ...prev, [key]: value }))
   const [sortMode, setSortMode] = useState(false)
   const [sortBusy, setSortBusy] = useState(false)
   const [sortError, setSortError] = useState('')
@@ -130,7 +136,8 @@ export default function PeoplePage({ userId }: { userId: string }) {
     .filter((p) => showDirect === null ? true : showDirect === 'true' ? p.is_direct : !p.is_direct)
     .filter((p) => !canManage || registeredFilter === 'all'
       || (registeredFilter === 'me' ? !p.registered_by_pass_id : Boolean(p.registered_by_pass_id)))
-    .filter(p => matchesIntroducer(p, registrants, introducerSelected, introducerQuery, canManage)))
+    .filter(p => matchesIntroducer(p, registrants, introducerSelected, introducerQuery, canManage))
+    .filter(details.matches))
 
   // Preview each move locally: don't wait for the database to show the new order.
   // Save the full group in one RPC only when the user releases the handle.
@@ -269,7 +276,7 @@ export default function PeoplePage({ userId }: { userId: string }) {
     : filtered
 
   // 적용된 필터 수 (성별 제외)
-  const activeFilterCount = [statusFilter !== 'all', showDirect !== null, canManage && registeredFilter !== 'all', hasIntroducerFilter].filter(Boolean).length
+  const activeFilterCount = [statusFilter !== 'all', showDirect !== null, canManage && registeredFilter !== 'all', hasIntroducerFilter].filter(Boolean).length + details.activeCount
 
   const genderBtn = (label: string, value: GenderFilter, activeColor: { border: string; bg: string; color: string }) => (
     <button key={value} onClick={() => setFilter('gender', value)}
@@ -388,6 +395,65 @@ export default function PeoplePage({ userId }: { userId: string }) {
                 { border: 'rgba(255,255,255,0.3)', bg: 'rgba(255,255,255,0.08)', color: 'rgba(255,255,255,0.6)' })}
             </div>
           </div>
+          {/* 상세 조건: 기본 필터는 그대로 두고 필요한 경우에만 펼칩니다. */}
+          {canManage && (
+            <>
+              <div style={{ ...filterRowStyle, marginTop: 1 }}>
+                <span style={filterLabelStyle}>상세</span>
+                <div style={filterControlsStyle}>
+                  <button type="button" aria-expanded={showDetails}
+                    onClick={() => setShowDetails(v => !v)}
+                    style={{ ...filterControlStyle, color: '#c4b5fd', background: 'rgba(167,139,250,0.08)',
+                      cursor: 'pointer' }}>
+                    상세 조건{details.activeCount > 0 ? ' (' + details.activeCount + ')' : ''} {showDetails ? '▲' : '▼'}
+                  </button>
+                  {details.activeCount > 0 && (
+                    <button type="button" onClick={() => setDetailFilters(emptyPeopleDetailFilters())}
+                      aria-label="상세 조건 초기화"
+                      style={{ ...filterControlStyle, background: 'transparent', color: '#c4b5fd', cursor: 'pointer' }}>초기화</button>
+                  )}
+                </div>
+              </div>
+              {showDetails && (
+                <>
+                  {([
+                    { label: '나이', min: 'minAge', max: 'maxAge', unit: '살', limit: 130, step: 1 },
+                    { label: '키', min: 'minHeight', max: 'maxHeight', unit: 'cm', limit: 300, step: 0.1 },
+                  ] as const).map(({ label, min, max, unit, limit, step }) => (
+                    <div key={min} style={filterRowStyle}>
+                      <span style={filterLabelStyle} title={label === '나이' ? '인물 카드에 표시되는 나이 기준 (현재 연도 - 출생년도 + 1)' : '센티미터'}>{label}</span>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)', gap: 5, alignItems: 'center',
+                        width: '100%', maxWidth: 300, minWidth: 0, justifySelf: 'start' }}>
+                        {([min, max] as const).map((key, index) => (
+                          <div key={key} style={{ display: 'contents' }}>
+                            {index === 1 && <span aria-hidden="true" style={{ color: '#a9a3c9', fontSize: 12 }}>~</span>}
+                            <input type="number" inputMode={step === 1 ? 'numeric' : 'decimal'} min={1} max={limit} step={step}
+                              aria-label={(index === 0 ? '최소 ' : '최대 ') + label + ' (' + unit + ')'}
+                              placeholder={(index === 0 ? '최소 ' : '최대 ') + unit}
+                              className="input-field" style={introducerControlStyle}
+                              value={detailFilters[key]} onChange={e => setDetail(key, e.target.value)} />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                  {([
+                    ['지역', 'location', '예: 서울, 수원'],
+                    ['직장', 'job', '예: 삼성, 병원'],
+                  ] as const).map(([label, key, placeholder]) => (
+                    <div key={key} style={filterRowStyle}>
+                      <span style={filterLabelStyle}>{label}</span>
+                      <input type="search" aria-label={label + ' 검색'} placeholder={placeholder} maxLength={80}
+                        className="input-field" style={{ ...introducerControlStyle, maxWidth: 300, justifySelf: 'start',
+                          appearance: 'none', WebkitAppearance: 'none' }}
+                        value={detailFilters[key]} onChange={e => setDetail(key, e.target.value)} />
+                    </div>
+                  ))}
+                </>
+              )}
+              {details.error && <p role="alert" style={{ color: '#fca5a5', fontSize: 12, margin: 0 }}>{details.error}</p>}
+            </>
+          )}
         </div>
       )}
 
@@ -419,7 +485,7 @@ export default function PeoplePage({ userId }: { userId: string }) {
       {filtered.length === 0 ? (
         <div style={{ textAlign: 'center', padding: '64px 0', color: 'rgba(255,255,255,0.25)' }}>
           <div style={{ fontSize: 40, marginBottom: 12 }}>👤</div>
-          {hasIntroducerFilter ? '조건에 맞는 인물이 없어요' : showInactive ? '비활성 인물이 없어요' : '등록된 인물이 없어요'}
+          {details.error || (hasIntroducerFilter || details.activeCount > 0 ? '조건에 맞는 인물이 없어요' : showInactive ? '비활성 인물이 없어요' : '등록된 인물이 없어요')}
         </div>
       ) : (
         displayedPeople.map((p, index) => {
