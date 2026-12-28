@@ -1,3 +1,4 @@
+import GuestPhotoUpload from '@/components/GuestPhotoUpload'
 import { useRef, useState } from 'react'
 import { guestFn, supabase } from '@/lib/supabase'
 import { S } from '@/styles'
@@ -167,6 +168,7 @@ export default function GuestRegisterForm({ kind, deviceKey, visitorName = '', o
             </div>
             {done.personId ? (
               <>
+                <GuestPhotoUpload deviceKey={deviceKey} personId={done.personId} />
                 <button type="button" disabled={shareBusy} onClick={() => void sendRequest()}
                   style={{ ...S.btnPrimary, width: '100%', padding: '16px 14px', fontSize: 15,
                     marginBottom: 10 }}>

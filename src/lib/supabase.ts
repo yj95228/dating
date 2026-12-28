@@ -22,7 +22,9 @@ export const guestFn = (name: 'guest-share' | 'guest-consent' | 'guest-portal') 
   // This branch changes only the portal; keep the existing browse/consent functions.
   const portalPreview = name === 'guest-portal' && import.meta.env.VITE_VERCEL_ENV === 'preview'
     && import.meta.env.VITE_VERCEL_GIT_COMMIT_REF === 'feat/introducer-access-management'
-  return name + (portalPreview ? '-preview' : guestFunctionSuffix)
+  const followupPreview = name === 'guest-share' && import.meta.env.VITE_VERCEL_ENV === 'preview'
+    && import.meta.env.VITE_VERCEL_GIT_COMMIT_REF === 'feat/guest-followup'
+  return name + (followupPreview ? '-followup-preview' : portalPreview ? '-preview' : guestFunctionSuffix)
 }
 
 export const supabase = createClient(

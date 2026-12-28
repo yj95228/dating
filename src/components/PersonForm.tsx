@@ -1,3 +1,4 @@
+import PrivatePhoto from '@/components/PrivatePhoto'
 import { useState, useEffect, useRef, useId } from 'react'
 import type { PersonFormState, PersonStatus } from '@/types'
 import { readPersonDraft, writePersonDraft } from '@/lib/personDraft'
@@ -239,7 +240,7 @@ export default function PersonForm({ initial, onSave, draftUserId, lockProfile =
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
               {form.photos.map((ph, i) => (
                 <div key={i} style={{ position: 'relative' }}>
-                  <img src={ph} style={{ width: 64, height: 64, borderRadius: 12, objectFit: 'cover', border: '1px solid rgba(255,255,255,0.1)' }} />
+                  <PrivatePhoto src={ph} style={{ width: 64, height: 64, borderRadius: 12, objectFit: 'cover', border: '1px solid rgba(255,255,255,0.1)' }} />
                   <button onClick={() => setForm((f) => ({ ...f, photos: f.photos.filter((_, j) => j !== i) }))}
                     style={{ position: 'absolute', top: -6, right: -6, width: 18, height: 18, borderRadius: '50%', background: '#ef4444', border: 'none', color: 'white', fontSize: 10, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>×</button>
                 </div>

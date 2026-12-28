@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { useData } from '@/hooks/useData'
 import { guestFn, supabase } from '@/lib/supabase'
 import { loadGuestInterestCounts } from '@/lib/guestInterestCounts'
+import { isTransientRead, ReadFailure, retryRead } from '@/lib/retryRead'
 import { getPersonDisplayName } from '@/constants'
 import { S } from '@/styles'
 
@@ -86,6 +87,7 @@ export default function AdminGuestPage() {
   })
   const [reloadKey, setReloadKey] = useState(0)
   const [listLoading, setListLoading] = useState(true)
+  const [listError, setListError] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -106,35 +108,39 @@ export default function AdminGuestPage() {
   useEffect(() => {
     if (!canManage) return
     let cancelled = false
+    const controller = new AbortController()
     setListLoading(true)
+    setListError('')
     const load = async () => {
+      const { loaded, loadedChoices, count } = await retryRead(async signal => {
       let query = supabase.from('guest_interest_requests')
         .select('id,nickname,applicant_kind,applicant_person_id,status,created_at', { count: 'exact' })
         .order('created_at', { ascending: false })
         .order('id', { ascending: false })
       if (tab === 'pending') query = query.in('status', ['new', 'checking'])
       else if (tab !== 'all') query = query.eq('status', tab)
-      const { data, error: queryError, count } = await query.range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1)
-      if (queryError) throw queryError
+      const { data, error: queryError, count, status } = await query.range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1).abortSignal(signal)
+      if (queryError) throw new ReadFailure('신청 목록을 불러오지 못했어요.', isTransientRead(status, queryError.code))
       const loaded = (data ?? []) as Interest[]
       let loadedChoices: Choice[] = []
       if (loaded.length) {
         const result = await supabase.from('guest_interest_choices')
-          .select('request_id,person_id,response,responded_at,responded_by').in('request_id', loaded.map(req => req.id))
-        if (result.error) throw result.error
+          .select('request_id,person_id,response,responded_at,responded_by').in('request_id', loaded.map(req => req.id)).abortSignal(signal)
+        if (result.error) throw new ReadFailure('신청 응답을 불러오지 못했어요.', isTransientRead(result.status, result.error.code))
         loadedChoices = (result.data ?? []) as Choice[]
       }
+        return { loaded, loadedChoices, count }
+      }, { signal: controller.signal })
       if (cancelled) return
       setTotal(count ?? 0)
       setRequests(prev => page === 0 ? loaded :
         [...prev, ...loaded.filter(req => !prev.some(previous => previous.id === req.id))])
-      setChoices(prev => page === 0 ? loadedChoices : [...prev, ...loadedChoices])
-      setError('')
+      setChoices(prev => page === 0 ? loadedChoices : [...prev.filter(choice => !loaded.some(req => req.id === choice.request_id)), ...loadedChoices])
     }
     void load().catch(err => {
-      if (!cancelled) setError(err instanceof Error ? err.message : '신청 목록을 불러오지 못했어요.')
+      if (!cancelled) setListError(err instanceof Error ? err.message : '신청 목록을 불러오지 못했어요.')
     }).finally(() => { if (!cancelled) setListLoading(false) })
-    return () => { cancelled = true }
+    return () => { cancelled = true; controller.abort() }
   }, [canManage, tab, page, reloadKey])
 
   useEffect(() => {
@@ -247,9 +253,10 @@ export default function AdminGuestPage() {
       setReloadKey(value => value + 1)
     }
   })
-  const respondFor = (requestId: string, personId: number, response: 'accepted' | 'declined') => run(async () => {
+  const respondFor = (requestId: string, personId: number, response: 'accepted' | 'declined' | 'pending') => run(async () => {
+    if (response === 'pending' && !window.confirm('이 응답을 취소하고 응답 대기로 돌릴까요? 자동 거절 기록만 정리돼요.')) return
     const { data, error: invokeError } = await supabase.functions.invoke(guestFn('guest-share'), {
-      body: { action: 'admin-respond-interest', requestId, personId, response },
+      body: { action: response === 'pending' ? 'admin-reset-interest-response' : 'admin-respond-interest', requestId, personId, response },
     })
     if (invokeError || data?.error) {
       let message = typeof data?.error === 'string' ? data.error : '응답을 저장하지 못했어요.'
@@ -262,10 +269,11 @@ export default function AdminGuestPage() {
     }
     setChoices(prev => prev.map(choice =>
       choice.request_id === requestId && choice.person_id === personId
-        ? { ...choice, response, responded_by: 'admin', responded_at: new Date().toISOString() } : choice))
+        ? { ...choice, response, responded_by: response === 'pending' ? null : 'admin',
+          responded_at: response === 'pending' ? null : new Date().toISOString() } : choice))
     // A decline may have added (or a later accept removed) an automatic '실패' match.
     await refetch()
-    setNotice('운영자 응답으로 저장했어요.')
+    setNotice(response === 'pending' ? '응답을 취소했어요. 다시 응답할 수 있어요.' : '운영자 응답으로 저장했어요.')
   })
   // An accepted interest becomes a '진행중' match when the requester is linked to a
   // person of the opposite gender. A declined one is recorded as '실패' by the server.
@@ -493,7 +501,7 @@ export default function AdminGuestPage() {
             </button>
           ))}
         </div>
-        {requests.length === 0 && !listLoading && (
+        {requests.length === 0 && !listLoading && !listError && (
           <p style={{ color: '#a9a3c9', fontSize: 13 }}>이 상태의 신청이 없어요.</p>
         )}
         {requests.map(req => {
@@ -563,6 +571,11 @@ export default function AdminGuestPage() {
                             </button>
                           ))}
                         </div>
+                      )}
+                      {open && choice.response !== 'pending' && (
+                        <button type="button" className="btn-icon" disabled={busy}
+                          onClick={() => void respondFor(req.id, choice.person_id, 'pending')}
+                          style={{ display: 'block', margin: '8px 0 0 auto', fontSize: 12, color: '#c4b5fd' }}>응답 취소</button>
                       )}
                       {open && choice.response === 'accepted' && (() => {
                         const pair = matchPair(req.applicant_person_id, choice.person_id)
@@ -635,14 +648,19 @@ export default function AdminGuestPage() {
         {listLoading && <p role="status" style={{ fontSize: 12, color: '#a9a3c9' }}>
           신청을 불러오는 중...
         </p>}
-        {!listLoading && requests.length < total && (
+        {listError && <div role="alert" style={{ fontSize: 12, color: '#f87171', marginTop: 8 }}>
+          {listError} {requests.length > 0 && '기존 조회 결과를 표시하고 있어요.'}
+          <button type="button" className="btn-outline" disabled={listLoading}
+            onClick={() => setReloadKey(value => value + 1)} style={{ marginLeft: 8, fontSize: 12 }}>다시 시도</button>
+        </div>}
+        {!listLoading && !listError && requests.length < total && (
           <button type="button" className="btn-outline"
             style={{ display: 'block', width: '100%', marginTop: 10 }}
             onClick={() => setPage(current => current + 1)}>
             더 보기 ({requests.length}/{total})
           </button>
         )}
-        {!listLoading && requests.length > 0 && requests.length >= total && (
+        {!listLoading && !listError && requests.length > 0 && requests.length >= total && (
           <p style={{ textAlign: 'center', color: '#a9a3c9', fontSize: 11 }}>
             {requests.length}건 표시 중
           </p>

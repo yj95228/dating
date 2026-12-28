@@ -1,3 +1,4 @@
+import { usePhotoSource } from '@/lib/privatePhoto'
 import { getAvatarBg } from '@/constants'
 import type { Gender } from '@/types'
 
@@ -13,7 +14,7 @@ interface AvatarProps {
 
 export default function Avatar({ photos, name, label, gender, pid, size = 56, onClick }: AvatarProps) {
   const bg = getAvatarBg(gender, pid)
-  const photo = photos?.[0]
+  const photo = usePhotoSource(photos?.[0])
 
   const sharedStyle: React.CSSProperties = {
     width: size, height: size, borderRadius: '50%',

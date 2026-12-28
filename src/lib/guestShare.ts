@@ -36,11 +36,11 @@ export type CallResult<T> = { ok: true; data: T } | { ok: false; status: number;
 // Calls a visitor action on the guest-share Edge Function and normalizes the error text.
 export async function callGuestShare<T = Record<string, unknown>>(
   deviceKey: string, action: string, body: Record<string, unknown> = {},
-  fallback = '처리하지 못했어요. 잠시 후 다시 시도해 주세요.',
+  fallback = '처리하지 못했어요. 잠시 후 다시 시도해 주세요.', signal?: AbortSignal,
 ): Promise<CallResult<T>> {
   try {
     const { data, error } = await supabase.functions.invoke(guestFn('guest-share'), {
-      body: { action, token: 'public', accessToken: deviceKey, ...body },
+      body: { action, token: 'public', accessToken: deviceKey, ...body }, signal,
     })
     if (error || (data && typeof data === 'object' && 'error' in data)) {
       return { ok: false, status: statusOf(error),

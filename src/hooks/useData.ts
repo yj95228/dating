@@ -1,3 +1,4 @@
+import { removePrivatePhotos } from '@/lib/privatePhoto'
 import { useState, useEffect, useCallback, useRef, useContext, createContext, ReactNode, createElement } from 'react'
 import { guestFn, supabase } from '@/lib/supabase'
 import type { Person, Match, Registrant, PersonInsert, MatchInsert, MatchResult, PersonStatus, UserRole, Gender } from '@/types'
@@ -195,15 +196,17 @@ function useDataInternal(role: UserRole, viewerGender: Gender | null, initialDat
       .update(changes)
       .eq('id', id)
     if (error) throw error
-    await fetchAll(false)
+    const removed = (people.find(p => p.id === id)?.photos ?? []).filter(photo => !photos.includes(photo))
+    try { await removePrivatePhotos(removed) } finally { await fetchAll(false) }
   }
 
   const deletePerson = async (id: number) => {
     if (!canManage) throw new Error('Permission denied')
     await supabase.from('matches').delete().or(`male_id.eq.${id},female_id.eq.${id}`)
+    const removed = people.find(p => p.id === id)?.photos ?? []
     const { error } = await supabase.from('people').delete().eq('id', id)
     if (error) throw error
-    await fetchAll()
+    try { await removePrivatePhotos(removed) } finally { await fetchAll() }
   }
 
   const updatePersonStatus = async (id: number, status: PersonStatus) => {

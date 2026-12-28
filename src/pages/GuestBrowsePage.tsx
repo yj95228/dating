@@ -1,3 +1,4 @@
+import { isTransientRead, ReadFailure, retryRead } from '@/lib/retryRead'
 import { Fragment, useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { guestFn, supabase } from '@/lib/supabase'
@@ -64,11 +65,14 @@ const failureText = async (error: unknown, fallback: string) => {
   } catch { return fallback }
 }
 
-// Optional extras must never block the list, so failures resolve to null/empty.
-const fetchInterests = async (deviceKey: string): Promise<ReceivedInterest[] | null> => {
-  const result = await callGuestShare<{ interests?: ReceivedInterest[] }>(deviceKey, 'received-interests')
-  return result.ok && Array.isArray(result.data.interests) ? result.data.interests : null
-}
+// Optional extras never block the candidate list. Retry transient reads only.
+const fetchInterests = async (deviceKey: string): Promise<ReceivedInterest[]> =>
+  retryRead(async signal => {
+    const result = await callGuestShare<{ interests?: ReceivedInterest[] }>(deviceKey, 'received-interests', {}, undefined, signal)
+    if (!result.ok) throw new ReadFailure(result.message, isTransientRead(result.status))
+    if (!Array.isArray(result.data.interests)) throw new ReadFailure('받은 관심을 불러오지 못했어요.', true)
+    return result.data.interests
+  })
 
 export default function GuestBrowsePage() {
 
@@ -81,6 +85,8 @@ export default function GuestBrowsePage() {
   const [registration, setRegistration] = useState<Registration | null>(null)
   const [profileBusy, setProfileBusy] = useState(false)
   const [interests, setInterests] = useState<ReceivedInterest[] | null>(null)
+  const [interestsError, setInterestsError] = useState('')
+  const [interestsLoading, setInterestsLoading] = useState(false)
   const [error, setError] = useState('')
   const [inviteToken, setInviteToken] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get('invite') ?? '')
   const [forwardInvite, setForwardInvite] = useState('')
@@ -124,9 +130,20 @@ export default function GuestBrowsePage() {
 
   // Received interest is only for the person themself (self or consent-link pass).
   const loadExtras = async (key: string, kind: Registration['kind'], stale: () => boolean = () => false) => {
-    const received = kind === 'other' ? null : await fetchInterests(key)
+    if (kind === 'other') {
+      if (!stale()) { setInterests(null); setInterestsError(''); setInterestsLoading(false) }
+      return
+    }
     if (stale()) return
-    setInterests(received)
+    setInterestsLoading(true); setInterestsError('')
+    try {
+      const received = await fetchInterests(key)
+      if (!stale()) setInterests(received)
+    } catch {
+      if (!stale()) setInterestsError('받은 관심을 불러오지 못했어요. 다시 시도해 주세요.')
+    } finally {
+      if (!stale()) setInterestsLoading(false)
+    }
   }
 
   useEffect(() => {
@@ -613,10 +630,11 @@ export default function GuestBrowsePage() {
           onBack={() => { setError(''); setStep('browse') }}
           onChanged={() => void refreshBrowse()}
           onRegisterMore={registration.canRegister ? () => setStep('register') : undefined} />
-      ) : step === 'received' && interests ? (
+      ) : step === 'received' ? (
         <GuestReceivedInterests deviceKey={deviceKey} interests={interests}
+          loading={interestsLoading} loadError={interestsError}
           onBack={() => { setError(''); setStep('browse') }}
-          onReload={async () => { const next = await fetchInterests(deviceKey); if (next) setInterests(next) }} />
+          onReload={() => loadExtras(deviceKey, registration?.kind ?? null)} />
       ) : loading ? (
         <p role="status" style={{ color: '#a9a3c9', fontSize: 13, lineHeight: 1.85,
           margin: '24px 0 26px', padding: '12px 2px' }}>프로필을 불러오는 중...</p>
@@ -703,16 +721,16 @@ export default function GuestBrowsePage() {
               )}
             </section>
           )}
-          {interests && interests.length > 0 && (
+          {registration?.kind !== 'other' && (Boolean(interests?.length) || Boolean(interestsError)) && (
             <button type="button" className="btn-outline"
-              onClick={() => { setError(''); setStep('received') }}
+              onClick={() => { setError(''); setStep('received'); void loadExtras(deviceKey, registration?.kind ?? null) }}
               style={{ display: 'block', width: '100%', padding: '13px 14px', fontSize: 14,
                 marginBottom: 16, textAlign: 'left' }}>
               💌 받은 관심
-              {interests.filter(item => item.response === 'pending' && !item.connected).length > 0 && (
+              {(interests ?? []).filter(item => item.response === 'pending' && !item.connected).length > 0 && (
                 <span style={{ marginLeft: 8, padding: '2px 8px', borderRadius: 10, fontSize: 12,
                   fontWeight: 700, background: '#f472b6', color: '#1a1830' }}>
-                  {interests.filter(item => item.response === 'pending' && !item.connected).length}
+                  {(interests ?? []).filter(item => item.response === 'pending' && !item.connected).length}
                 </span>
               )}
               <span style={{ float: 'right', color: '#c4b5fd' }}>›</span>

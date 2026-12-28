@@ -538,10 +538,12 @@ Deno.serve(async request => {
   let payload: Record<string, unknown>
   try {
     const raw = await request.text()
-    if (raw.length > 12000) return failure(headers, 413, '요청이 너무 커요.')
+    if (raw.length > 1060000) return failure(headers, 413, '요청이 너무 커요.')
     const parsed: unknown = JSON.parse(raw)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error('invalid')
     payload = parsed as Record<string, unknown>
+    if (payload.action !== 'upload-introducer-photo' && raw.length > 12000)
+      return failure(headers, 413, '요청이 너무 커요.')
   } catch { return failure(headers, 400, '잘못된 요청이에요.') }
 
   const admin = adminClient()
@@ -630,6 +632,7 @@ Deno.serve(async request => {
       || payload.action === 'register-profile' || payload.action === 'my-profile-link'
       || payload.action === 'my-people' || payload.action === 'my-person-link'
       || payload.action === 'update-my-person' || payload.action === 'set-my-person-active'
+      || payload.action === 'upload-introducer-photo'
       || payload.action === 'received-interests' || payload.action === 'respond-interest'
     const visitor = visitorAction ? await personalPass(admin, payload.accessToken) : null
     if (visitorAction && !visitor) {
@@ -720,6 +723,50 @@ Deno.serve(async request => {
         registration: registrationStatus(kind, Number(result.registered_count ?? status.registeredCount + 1),
           kind === 'self' ? personId : visitor!.personId),
       })
+    }
+
+    // Private JPEG upload: approved introducer, owned active candidate, before consent.
+    // Never return the object path or a public/signed URL to a guest.
+    if (payload.action === 'upload-introducer-photo') {
+      const personId = parsePersonId(payload.personId)
+      if (visitor!.kind !== 'introducer' || !visitor!.requestId)
+        return failure(headers, 403, '소개자만 사진을 등록할 수 있어요.')
+      if (!personId || payload.permissionConfirmed !== true || typeof payload.jpeg !== 'string'
+          || payload.jpeg.length > 1048576 || !/^[A-Za-z0-9+/]+={0,2}$/.test(payload.jpeg))
+        return failure(headers, 400, '사진과 본인 허락 여부를 확인해 주세요.')
+      const [own] = await ownedPeople(admin, visitor!.passId, personId)
+      if (!own) return failure(headers, 404, '내가 등록한 사람을 찾을 수 없어요.')
+      const consent = (await consentFacts(admin, [personId])).get(personId) ?? null
+      if (own.status !== '활성' || !introducerCanEdit(consent))
+        return failure(headers, 409, '본인이 이미 확인했거나 소개가 중단된 프로필이에요. 운영자에게 사진 추가를 요청해 주세요.')
+      if (!await withinRateLimit(admin, 'introducer-photo', visitor!.passId, { windowMs: 10 * 60 * 1000, max: 12 }))
+        return failure(headers, 429, '사진 등록이 많아요. 잠시 후 다시 시도해 주세요.')
+      let bytes: Uint8Array
+      try { bytes = Uint8Array.from(atob(payload.jpeg), c => c.charCodeAt(0)) }
+      catch { return failure(headers, 400, '사진을 확인해 주세요.') }
+      if (bytes.length < 5 || bytes.length > 786432 || bytes[0] !== 255 || bytes[1] !== 216 || bytes[2] !== 255
+          || bytes[bytes.length - 2] !== 255 || bytes[bytes.length - 1] !== 217)
+        return failure(headers, 400, 'JPG 사진만 등록할 수 있어요.')
+      const path = personId + '/' + crypto.randomUUID() + '.jpg'
+      const bucket = admin.storage.from('introducer-photos')
+      const { error: uploadError } = await bucket.upload(path, bytes, { contentType: 'image/jpeg', upsert: false, cacheControl: '0' })
+      if (uploadError) return failure(headers, 503, '사진을 저장하지 못했어요. 다시 시도해 주세요.')
+      const { data, error: appendError } = await admin.rpc('append_guest_introducer_photo', {
+        p_pass_id: visitor!.passId, p_person_id: personId, p_path: path,
+      })
+      const result = (data ?? {}) as { updated?: boolean; error?: string }
+      if (appendError || !result.updated) {
+        // A transport failure may occur after the DB committed. Delete only when known unlinked.
+        if (!appendError && result.error) await bucket.remove([path])
+        else {
+          const { data: check, error: checkError } = await admin.from('people').select('photos').eq('id', personId).maybeSingle()
+          if (!checkError && !check?.photos?.includes('private-photo:' + path)) await bucket.remove([path])
+          if (!checkError && check?.photos?.includes('private-photo:' + path)) return response(headers, 200, { uploaded: true })
+        }
+        return failure(headers, result.error === 'decided' ? 409 : 503,
+          result.error === 'decided' ? '본인이 이미 확인했어요. 운영자에게 사진 추가를 요청해 주세요.' : '사진을 등록하지 못했어요.')
+      }
+      return response(headers, 200, { uploaded: true })
     }
 
     // A visitor edits or withdraws their own profile through the existing consent
@@ -974,6 +1021,23 @@ Deno.serve(async request => {
         }
       }
       return response(headers, 200, { registrants })
+    }
+
+    // Reset only while the request is open; the RPC clears the exact automatic failure atomically.
+    if (payload.action === 'admin-reset-interest-response') {
+      const requestId = parseUuid(payload.requestId)
+      const personId = parsePersonId(payload.personId)
+      if (!requestId || !personId) return failure(headers, 400, '응답을 확인해 주세요.')
+      const { data, error } = await admin.rpc('reset_guest_interest_response', {
+        p_request_id: requestId, p_person_id: personId,
+      })
+      if (error) return failure(headers, 503, '응답을 취소하지 못했어요. 잠시 후 다시 시도해 주세요.')
+      const result = (data ?? {}) as { changed?: boolean; error?: string }
+      if (result.error || typeof result.changed !== 'boolean') {
+        const [code, message] = respondFailures[result.error ?? ''] ?? [503, '응답을 취소하지 못했어요.']
+        return failure(headers, code, message)
+      }
+      return response(headers, 200, { requestId, personId, response: 'pending', changed: result.changed })
     }
 
     // Administrator answers for a chosen person (e.g. nobody reachable owns them).
