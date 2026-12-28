@@ -1,3 +1,5 @@
+import PrivatePhoto from '@/components/PrivatePhoto'
+import { readPhotoBlob } from '@/lib/privatePhoto'
 import { useState } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useData } from '@/hooks/useData'
@@ -85,8 +87,7 @@ export default function PersonDetail() {
     try {
       const files = await Promise.all(
         person.photos.map(async (url, i) => {
-          const res = await fetch(url)
-          const blob = await res.blob()
+          const blob = await readPhotoBlob(url)
           return new File([blob], `photo_${i + 1}.jpg`, { type: blob.type })
         })
       )
@@ -108,8 +109,7 @@ export default function PersonDetail() {
     try {
       const files = await Promise.all(
         person.photos.map(async (url, i) => {
-          const res = await fetch(url)
-          const blob = await res.blob()
+          const blob = await readPhotoBlob(url)
           return new File([blob], `photo_${i + 1}.jpg`, { type: blob.type })
         })
       )
@@ -247,7 +247,7 @@ export default function PersonDetail() {
           <div className="section-label">사진 ({person.photos.length}장)</div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
             {person.photos.map((ph, i) => (
-              <img key={i} src={ph}
+              <PrivatePhoto key={i} src={ph}
                 onClick={() => setLightbox({ photos: person.photos, idx: i })}
                 style={{ width: '100%', aspectRatio: '1', objectFit: 'cover', borderRadius: 12, cursor: 'pointer', border: '1px solid rgba(255,255,255,0.08)' }}
               />

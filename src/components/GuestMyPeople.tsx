@@ -1,3 +1,4 @@
+import GuestPhotoUpload from '@/components/GuestPhotoUpload'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { S } from '@/styles'
 import { getAge } from '@/constants'
@@ -185,6 +186,7 @@ export default function GuestMyPeople({ deviceKey, visitorName, onBack, onChange
                 </button>
               )}
             </div>
+            {person.editable && person.status === '활성' && <GuestPhotoUpload deviceKey={deviceKey} personId={person.id} />}
             {editingId === person.id && (
               <EditForm person={person} deviceKey={deviceKey}
                 onCancel={() => setEditingId(null)}

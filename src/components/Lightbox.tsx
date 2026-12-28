@@ -1,3 +1,4 @@
+import { usePhotoSource } from '@/lib/privatePhoto'
 import { useState, useEffect, useRef } from 'react'
 
 interface LightboxProps {
@@ -31,6 +32,7 @@ function getTouchPosition(touches: React.TouchList): TouchPosition | null {
 
 export default function Lightbox({ photos, startIdx, onClose }: LightboxProps) {
   const [idx, setIdx] = useState(startIdx)
+  const photoSource = usePhotoSource(photos[idx])
   const [view, setView] = useState(initialView)
   const viewRef = useRef(initialView)
   const viewportRef = useRef<HTMLDivElement>(null)
@@ -200,7 +202,7 @@ export default function Lightbox({ photos, startIdx, onClose }: LightboxProps) {
       >
         <img
           ref={imageRef}
-          src={photos[idx]}
+          src={photoSource}
           alt={`사진 ${idx + 1}`}
           draggable={false}
           onLoad={resetView}
